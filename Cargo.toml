@@ -1,0 +1,38 @@
+[package]
+name = "easy-dpi"
+version = "1.0.0"
+edition = "2024"
+description = "Targeted DPI desync that only touches selected sites and apps (WinDivert + egui)"
+license = "MIT"
+
+[lib]
+name = "easy_dpi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "easy-dpi"
+path = "src/main.rs"
+# The exe carries a requireAdministrator manifest, so its (empty) test harness would need UAC.
+test = false
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+directories = "6.0.0"
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+parking_lot = "0.13.0"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+tray-icon = "0.27.0"
+# `static` compiles the vendored WinDivert 2.2.2 user-mode library into the exe,
+# so only WinDivert64.sys has to sit next to the binary.
+windivert = { version = "0.7.0-beta.4", features = ["static"] }
+# for ChecksumFlags (not re-exported by windivert's prelude); same version windivert uses
+windivert-sys = "0.11.0-beta.2"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[build-dependencies]
+winresource = "0.1.34"

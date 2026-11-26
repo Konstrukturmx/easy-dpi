@@ -1,0 +1,151 @@
+//! DNS message parsing (question name + A/AAAA answers) and the target IP book.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
+
+pub struct Message {
+    pub id: u16,
+    pub is_response: bool,
+    pub qname: String,
+    pub answers: Vec<IpAddr>,
+}
+
+fn be16(b: &[u8], i: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]))
+}
+
+/// Reads a (possibly compressed) name starting at `pos`; returns the name and the position after it.
+fn read_name(b: &[u8], mut pos: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut after = None;
+    for _ in 0..64 {
+        let len = *b.get(pos)? as usize;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            let ptr = (be16(b, pos)? & 0x3FFF) as usize;
+            after.get_or_insert(pos + 2);
+            pos = ptr;
+            continue;
+        }
+        let label = b.get(pos + 1..pos + 1 + len)?;
+        labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+        pos += 1 + len;
+    }
+    Some((labels.join("."), after.unwrap_or(pos)))
+}
+
+pub fn parse(b: &[u8]) -> Option<Message> {
+    let id = be16(b, 0)?;
+    let flags = be16(b, 2)?;
+    let qd = be16(b, 4)?;
+    let an = be16(b, 6)?;
+    if qd == 0 {
+        return None;
+    }
+    let (qname, mut pos) = read_name(b, 12)?;
+    pos += 4; // qtype + qclass
+    for _ in 1..qd {
+        let (_, p) = read_name(b, pos)?;
+        pos = p + 4;
+    }
+    let mut answers = Vec::new();
+    for _ in 0..an {
+        let Some((_, p)) = read_name(b, pos) else { break };
+        let (Some(ty), Some(rdlen)) = (be16(b, p), be16(b, p + 8)) else { break };
+        let rd = p + 10;
+        let Some(data) = b.get(rd..rd + rdlen as usize) else { break };
+        match (ty, data.len()) {
+            (1, 4) => answers.push(IpAddr::V4(Ipv4Addr::new(data[0], data[1], data[2], data[3]))),
+            (28, 16) => answers.push(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?))),
+            _ => {}
+        }
+        pos = rd + rdlen as usize;
+    }
+    Some(Message { id, is_response: flags & 0x8000 != 0, qname, answers })
+}
+
+/// IPs learned from DNS answers. Used only when a ClientHello is too large for the SNI
+/// to be in its first segment. An IP that any non-target name also resolved to is
+/// "shared" (e.g. a Cloudflare IP used by other sites) and is never used as a fallback.
+#[derive(Default)]
+pub struct IpBook {
+    target: HashMap<IpAddr, Instant>,
+    shared: HashSet<IpAddr>,
+}
+
+const KEEP: Duration = Duration::from_secs(60 * 60);
+const MAX_SHARED: usize = 100_000;
+
+impl IpBook {
+    pub fn learn(&mut self, target_name: bool, ips: &[IpAddr]) {
+        let now = Instant::now();
+        for ip in ips {
+            if target_name {
+                self.target.insert(*ip, now);
+            } else {
+                if self.shared.len() >= MAX_SHARED {
+                    self.shared.clear();
+                }
+                self.shared.insert(*ip);
+            }
+        }
+    }
+
+    pub fn is_target_only(&self, ip: &IpAddr) -> bool {
+        !self.shared.contains(ip) && self.target.get(ip).is_some_and(|t| t.elapsed() < KEEP)
+    }
+
+    pub fn target_count(&self) -> usize {
+        self.target.len()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Builds a DNS response for `name` with the given A records (answers use a name pointer).
+    pub fn response(id: u16, name: &str, ips: &[[u8; 4]]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&id.to_be_bytes());
+        b.extend_from_slice(&0x8180u16.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&(ips.len() as u16).to_be_bytes());
+        b.extend_from_slice(&[0, 0, 0, 0]);
+        for l in name.split('.') {
+            b.push(l.len() as u8);
+            b.extend_from_slice(l.as_bytes());
+        }
+        b.push(0);
+        b.extend_from_slice(&[0, 1, 0, 1]);
+        for ip in ips {
+            b.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            b.extend_from_slice(ip);
+        }
+        b
+    }
+
+    #[test]
+    fn parses_answers() {
+        let r = response(0x1234, "Discord.com", &[[162, 159, 128, 233], [162, 159, 135, 232]]);
+        let m = parse(&r).unwrap();
+        assert!(m.is_response);
+        assert_eq!(m.id, 0x1234);
+        assert_eq!(m.qname, "discord.com");
+        assert_eq!(m.answers.len(), 2);
+    }
+
+    #[test]
+    fn shared_ips_are_not_trusted() {
+        let a: IpAddr = "162.159.128.233".parse().unwrap();
+        let mut book = IpBook::default();
+        book.learn(true, &[a]);
+        assert!(book.is_target_only(&a));
+        book.learn(false, &[a]);
+        assert!(!book.is_target_only(&a));
+    }
+}
