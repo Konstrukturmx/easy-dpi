@@ -6,15 +6,16 @@ It is a single file: `easy-dpi.exe`. WinDivert is linked into it, and `WinDivert
 
 ## Download
 
-Get `easy-dpi-1.0.0-win-x64.zip` from the [v1.0 release](https://github.com/Konstrukturmx/easy-dpi/releases/tag/v1.0). The release lists the SHA-256 of every file (`SHA256SUMS.txt`).
+Get `easy-dpi.exe` (or `easy-dpi-<version>-win-x64.zip`) from the [latest release](https://github.com/Konstrukturmx/easy-dpi/releases/latest). The release lists the SHA-256 of every file (`SHA256SUMS.txt`). From 1.1.0 on, the app updates itself (see **Updates**).
 
 - **VirusTotal report for `easy-dpi.exe` v1.0:** [https://www.virustotal.com/gui/file/91b9ee2d2f83c0f64d6fce8206e2b8b12be57725014be022be74120d45475eaa](https://www.virustotal.com/gui/file/91b9ee2d2f83c0f64d6fce8206e2b8b12be57725014be022be74120d45475eaa)
-- The exe is not signed with a trusted certificate, so SmartScreen may warn on first run. Some antivirus products flag any WinDivert-based tool by heuristics.
+- From 1.1.0 the exe is signed with the project's own (self-signed) certificate, `CN=discord-dpi test signing`. That proves the file is unmodified, but it is not a trusted CA certificate, so SmartScreen may still warn on first run. Some antivirus products flag any WinDivert-based tool by heuristics.
 
 Check a download in PowerShell:
 
 ```powershell
-Get-FileHash .\easy-dpi-1.0.0-win-x64.zip -Algorithm SHA256
+Get-FileHash .\easy-dpi.exe -Algorithm SHA256
+(Get-AuthenticodeSignature .\easy-dpi.exe).SignerCertificate.Thumbprint   # 0ED8071EB74B16FA6EEC1EE58917F043219DF7EB
 ```
 
 ## First run
@@ -29,7 +30,7 @@ Get-FileHash .\easy-dpi-1.0.0-win-x64.zip -Algorithm SHA256
 |---|---|---|---|
 | tls | always | divert | Outbound :443 ClientHello starts, plus packets that could be the second half of one |
 | synack | fake + auto TTL | copy only | SYN-ACKs from :443, to measure hop distance |
-| socket | "Target app only" | copy only | TCP connect/close events, to know which process owns each connection |
+| socket | always (required only for "Target app only") | copy only | TCP connect/close events to :443, to know which process owns each connection. Feeds "Target app only", the isolation audit and endpoint discovery; it never holds or changes anything |
 | dns-seen | IP fallback | copy only | DNS replies |
 | dns-fix | DNS fix | divert | Outbound UDP/53 queries (not the app's own resolver socket) |
 
@@ -85,9 +86,54 @@ The **Diagnostics** section of the window tests whether the target actually gets
   - resolves the target through the trusted resolvers *and* through the system resolver, so DNS poisoning is caught by the mismatch;
   - opens a real TLS handshake to a target server and to a neutral control site, so a general outage is told apart from target-specific blocking;
   - because the probe sends a real target ClientHello, it can tell whether the engine's own desync fired, which separates "our trick failed" from "something downstream still reset it".
-- **Fix the target automatically** runs the test and, if the target is blocked, changes **only easy-dpi's own settings**: it turns the DNS fix on, then tries each preset, restarting and re-testing after each, and stops as soon as the target connects.
+- **Fix the target automatically** runs the test and, if the target is blocked, changes **only easy-dpi's own settings**: it turns the DNS fix on, then tries each preset, restarting and re-testing after each, and stops as soon as the target connects. If nothing works, your previous settings are put back; with no internet at all it changes nothing.
 
 It never changes antivirus or firewall settings.
+
+The diagnosis also reports:
+
+- **Per-endpoint block type.** `discord.com`, `gateway.discord.gg`, `cdn.discordapp.com`, `media.discordapp.net` and `updates.discord.com` are probed in parallel. Each gets a verdict: reachable, DNS poisoned, handshake reset by DPI, fake TLS alert injected, handshake silently dropped (blackhole), IP blocked, or can't be resolved.
+  - The auto-fixer tries the presets that suit the most common block type first. For example, checksum and SEQ fakes go first against DPI that silently drops handshakes.
+  - An IP block is reported as something no DPI trick can fix.
+- **VPN.** A full-tunnel VPN, a split-tunnel VPN, or an idle VPN app is detected from the adapters, the route to the internet and the running programs. While a VPN carries your traffic, easy-dpi isn't needed and may disturb it.
+- **Isolation audit.** The audit checks that only Discord traffic is changed. It flags:
+  - extra target domains outside Discord;
+  - connections matched by IP without a host name;
+  - Discord connections that came from other programs, such as a browser tab, with the "Target app only" switch to exclude them.
+- **Endpoint discovery.** Every Discord host name seen is remembered, most recent first, up to 256. Examples are voice servers like `frankfurt1234.discord.media`.
+  - The 48 most recent are pinned by the hosts-file DNS fix too, because the hosts file has no wildcards.
+  - Host names the Discord app uses outside Discord's domains are listed under "Other hosts the Discord app uses". They are only changed if you click **Add**.
+
+## Windows DNS button (Cloudflare encrypted DNS)
+
+**Windows DNS → Use Cloudflare encrypted DNS…** switches the active network adapter to the setup that defeats ISP DNS poisoning without touching the antivirus:
+
+- IPv4 DNS `1.1.1.1` and `1.0.0.1`, and IPv6 DNS `2606:4700:4700::1111` and `2606:4700:4700::1001`.
+- DNS over HTTPS **On (automatic template)** for all four servers, the same values Windows Settings writes.
+
+It only runs when you click it and confirm, never from the auto-fixer. Your previous DNS settings are saved to `dns-backup.json` first, and **Restore previous DNS** puts exactly those back. It needs Windows 11; on Windows 10 it changes nothing and says so.
+
+## Updates
+
+easy-dpi checks [GitHub releases](https://github.com/Konstrukturmx/easy-dpi/releases) 45 s after launch and then every 6 hours. A newer version is installed automatically, which briefly drops target connections while the app restarts. Untick **Updates → Install new versions automatically** to turn that off; **Check now** then only downloads and verifies, and **Install now** installs.
+
+An update is installed only if all of these hold:
+
+- it comes over HTTPS from this repository's release downloads;
+- its version is newer than the running one, never a downgrade or a pre-release;
+- its size matches the release;
+- its signature is intact and signed by the pinned certificate thumbprint `0ED8071EB74B16FA6EEC1EE58917F043219DF7EB`.
+
+The previous exe is kept as `easy-dpi.exe.old` for a manual rollback. A release whose exe turns out older than its tag is not retried.
+
+## Target app detection
+
+The Discord install is found automatically: Stable, PTB, Canary and Development under `%LOCALAPPDATA%`.
+
+- Launching goes through Squirrel's `Update.exe --processStart`, which always starts the newest version.
+- Without `Update.exe`, the newest `app-x.y.z` folder that contains the exe is used. Versions are compared numerically, so `1.0.10000` is newer than `1.0.9999`.
+- A saved path into an old `app-x.y.z` folder, which Discord deletes on update, is re-pointed at the newest version automatically.
+- **Target app (detected)** shows what was found, with **Launch now**.
 
 ## Antivirus (Kaspersky and others)
 
@@ -126,8 +172,13 @@ Command-line options:
 | `--minimized` | Never open the window at launch (used by the startup task) |
 | `--start` | Start the engine at launch |
 | `--exit-after N` | Quit by itself after N seconds (for unattended tests) |
-| `--self-test` | Run the diagnosis once, log the verdict and findings, then quit |
+| `--self-test` | Run the diagnosis once, log the verdict, every endpoint and the findings, then quit |
 | `--auto-fix` | Run the automatic problem-fixer once (changes own settings), then quit |
+| `--check-update` | Check GitHub, download and verify a newer release without installing it, then quit |
+| `--verify-startup` | Create, check and delete the startup task (restoring its previous state), then quit |
+| `--after-update` | Used by the updater: wait for the previous version to exit before starting |
+
+When Windows shuts down, restarts or signs out, the hosts-file DNS pins are removed. If a crash leaves any behind, the next launch removes them.
 
 ## Measured on a real connection (Türk Telekom, Windows 11, 25 Nov 2026)
 
@@ -145,13 +196,20 @@ Command-line options:
 
 ```powershell
 cargo test --lib
-.\release.ps1            # build, sign with a self-signed test cert, zip into dist\
-.\release.ps1 -PfxPath C:\path\cert.pfx   # sign with your own certificate
+.\release.ps1            # tests, clippy, build, sign with the pinned certificate, package into dist\
+.\release.ps1 -PfxPath C:\path\cert.pfx   # sign with your own certificate (must be pinned in src\updater.rs)
 .\release.ps1 -SkipSign
 ```
 
 - **Needs:** Rust (MSVC toolchain) and the Windows 10/11 SDK (`rc.exe` for the icon and manifest, `signtool.exe` for signing).
-- **Self-signed signing:** the script creates `CN=easy-dpi test signing` in `Cert:\CurrentUser\My` once and timestamps via DigiCert. A self-signed certificate does **not** remove SmartScreen or antivirus warnings; only a trusted CA certificate does, ideally EV.
+- **Outputs in `dist\`:** `easy-dpi.exe` (the auto-update asset), `easy-dpi-<ver>-win-x64.zip`, `easy-dpi-<ver>-source.zip`, and `SHA256SUMS.txt`.
+- **Publishing a release:**
+  1. Bump `version` in `Cargo.toml` and commit.
+  2. Run `release.ps1`.
+  3. Create a GitHub release whose tag is that version (`v1.1.0`).
+  4. Upload the four files from `dist\`. The exe asset must be named `easy-dpi.exe`.
+- **Signing:** the script signs with `CN=discord-dpi test signing` from `Cert:\CurrentUser\My` and timestamps via DigiCert. It refuses to finish unless the signer's thumbprint is in `PINNED_SIGNERS` in `src\updater.rs`, because installed copies would reject the update otherwise. To switch certificates, ship one release that pins both the old and the new thumbprint, signed with the old one.
+- A self-signed certificate does **not** remove SmartScreen or antivirus warnings; only a trusted CA certificate does, ideally EV.
 - **Icon:** a placeholder drawn in `src/icon.rs`. Drop your own `assets/app.ico` in to replace the exe icon. The window and tray icons come from `src/icon.rs`.
 
 ## Tests
@@ -161,7 +219,12 @@ cargo test --lib
 - WinDivert's own filter compiler accepting every filter.
 - WinDivert's filter evaluator showing what the handshake filter does and doesn't take.
 - SNI parsing, holding and releasing two-packet handshakes, and packet building.
-- DNS parsing, the process-name rules, the startup task XML, launcher command lines, extracting the driver file, and the config.
+- DNS parsing, including pointer loops and truncated names, the process-name rules, the startup task XML, launcher command lines, extracting the driver file, and the config, including invalid files.
+- **Updater:** version parsing and comparison, release selection, and rejecting downgrades, pre-releases, foreign URLs and bad sizes. Also the swap and its rollback, pinned-signer matching, rejecting an unsigned file, and the no-retry guard.
+- **Discord detection:** every channel, the newest `app-*` folder chosen numerically, a half-installed update skipped, and a stale saved path healed.
+- **Windows DNS button:** the generated scripts for Apply and Restore (static and DHCP), recognising the working setup, and rejecting a tampered backup before any script is built.
+- **Diagnostics:** per-endpoint block classification, the dominant block type, preset ordering, VPN adapter and process classification, and the isolation audit.
+- **Endpoint discovery and the hosts file:** host-name validation, recency, and bounds. Also an orphan BEGIN marker never deleting user lines, and discovered names never injecting a hosts line.
 
 Hot-path timings: `cargo run --release --example hotpath`.
 

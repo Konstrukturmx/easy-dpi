@@ -64,6 +64,8 @@ pub struct Stats {
     pub discovered: AtomicU64,
     /// Target handshakes from easy-dpi's own self-test probes (proves the probe was desynced)
     pub selftest_matched: AtomicU64,
+    /// Target handshakes whose connection the process tracker couldn't attribute
+    pub unattributed: AtomicU64,
     /// Rounds the hosts-file DNS fix has completed since Start (0 = not pinned yet)
     pub hosts_rounds: AtomicU64,
     pub desync_sent: AtomicU64,
@@ -78,13 +80,15 @@ impl Stats {
     pub fn summary(&self) -> String {
         let n = |a: &AtomicU64| a.load(Relaxed);
         format!(
-            "stats: hellos={} passed={} matched={} by_ip={} other_app={} not_app={} discovered={} held={} hold_timeouts={} \
-             desync_pkts={} other_passed={} dns_redirected={} dns_answered={} dns_failed={} errors={}",
+            "stats: hellos={} passed={} matched={} by_ip={} other_app={} self_test={} unattributed={} not_app={} discovered={} \
+             held={} hold_timeouts={} desync_pkts={} other_passed={} dns_redirected={} dns_answered={} dns_failed={} errors={}",
             n(&self.hellos),
             n(&self.passed),
             n(&self.matched),
             n(&self.matched_by_ip),
             n(&self.matched_other_app),
+            n(&self.selftest_matched),
+            n(&self.unattributed),
             n(&self.skipped_not_app),
             n(&self.discovered),
             n(&self.held),
@@ -111,6 +115,7 @@ impl Stats {
             &self.matched_other_app,
             &self.discovered,
             &self.selftest_matched,
+            &self.unattributed,
             &self.hosts_rounds,
             &self.desync_sent,
             &self.dns_redirected,
@@ -640,7 +645,9 @@ fn is_target(sh: &Shared, p: &Parsed, payload: &[u8], hello: &tls::Hello) -> boo
     match owned {
         Some(Owner::Other) => inc(&sh.stats.matched_other_app), // e.g. the target's site in a browser
         Some(Owner::SelfTest) => inc(&sh.stats.selftest_matched),
-        _ => {}
+        Some(Owner::Target) => {}
+        None if sh.tracking.load(Relaxed) => inc(&sh.stats.unattributed), // connect event missed/late
+        None => {}
     }
     if let Some(h) = host
         && owned != Some(Owner::SelfTest)
@@ -710,7 +717,13 @@ fn socket_thread(wd: WinDivert<SocketLayer>, sh: Arc<Shared>) {
             Ok(ev) => {
                 errors.ok();
                 let a = &ev.address;
-                let key = process::ConnKey { local_port: a.local_port(), remote: a.remote_address(), remote_port: a.remote_port() };
+                // A dual-stack socket reports an IPv4 peer as ::ffff:a.b.c.d, while its packets
+                // are plain IPv4; normalise so both sides use the same key.
+                let remote = match a.remote_address() {
+                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                    v4 => v4,
+                };
+                let key = process::ConnKey { local_port: a.local_port(), remote, remote_port: a.remote_port() };
                 match a.event() {
                     // easy-dpi's own connections are the self-test's probes: they must be handled
                     // like the target (so app-only mode can be tested), but they aren't the app.

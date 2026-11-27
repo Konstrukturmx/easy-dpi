@@ -205,21 +205,36 @@ pub fn swap(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
+/// `true` when `tag` was already installed and yet is still offered as newer: the release's exe
+/// is older than its tag (a stale asset or a forgotten version bump). Installing it again would
+/// restart the app into the same old version over and over, so it's skipped.
+pub fn already_tried(tag: &str, last_installed_tag: &str) -> bool {
+    !last_installed_tag.is_empty() && tag == last_installed_tag
+}
+
 /// Checks GitHub and, if a newer verified build exists, downloads and verifies it into
-/// `paths.new`. Returns the version that is ready to be swapped in, or `None`.
-pub fn prepare(paths: &Paths, log: &dyn Fn(String)) -> Result<Option<Version>, String> {
+/// `paths.new`. Returns the version and tag that are ready to be swapped in, or `None`.
+pub fn prepare(paths: &Paths, last_installed_tag: &str, log: &dyn Fn(String)) -> Result<Option<(Version, String)>, String> {
     let rel = fetch_latest()?;
     let Some(av) = pick_update(&rel, Version::current())? else {
         log(format!("update: {} is the latest version", Version::current()));
         return Ok(None);
     };
+    if already_tried(&av.tag, last_installed_tag) {
+        log(format!(
+            "update: {} was installed before but this is still {}; its exe is older than its tag, not retrying",
+            av.tag,
+            Version::current()
+        ));
+        return Ok(None);
+    }
     log(format!("update: {} available ({} bytes), downloading", av.tag, av.size));
     let _ = std::fs::remove_file(&paths.new);
     download(&av, &paths.new)?;
     match verify_signer(&paths.new) {
         Ok(thumb) => {
             log(format!("update: signature OK (signer {thumb})"));
-            Ok(Some(av.version))
+            Ok(Some((av.version, av.tag)))
         }
         Err(e) => {
             let _ = std::fs::remove_file(&paths.new);
@@ -412,6 +427,13 @@ mod tests {
         assert_eq!(r.assets[0].size, 8_607_744);
         assert_eq!(pick_update(&r, Version(1, 0, 0)), Ok(None));
         assert!(pick_update(&r, Version(0, 9, 0)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_release_that_didnt_take_is_not_retried() {
+        assert!(already_tried("v1.2.0", "v1.2.0"), "installed v1.2.0 but still older: its exe is stale");
+        assert!(!already_tried("v1.2.0", ""), "never installed anything");
+        assert!(!already_tried("v1.3.0", "v1.2.0"), "a newer tag is a fresh attempt");
     }
 
     #[test]

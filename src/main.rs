@@ -80,7 +80,7 @@ fn main() {
             tray::request_quit();
         });
     }
-    let headless_test = has("--self-test") || has("--auto-fix") || has("--check-update");
+    let headless_test = has("--self-test") || has("--auto-fix") || has("--check-update") || has("--verify-startup");
     // Start automatically on launch (default), or restore the last state if that's turned off.
     if ctl.cfg.start_on_launch || ctl.cfg.was_running || has("--start") || has("--self-test") || has("--auto-fix") {
         ctl.start();
@@ -99,6 +99,14 @@ fn main() {
     if has("--check-update") {
         ctl.check_update_blocking();
         tray::request_quit();
+    }
+    if has("--verify-startup") {
+        ctl.verify_startup_task();
+        tray::request_quit();
+    }
+    #[cfg(debug_assertions)]
+    if let Some(file) = args.iter().position(|a| a == "--update-from-file").and_then(|i| args.get(i + 1)) {
+        ctl.stage_local_update(std::path::Path::new(file));
     }
     if !headless_test {
         ctl.start_updater();

@@ -29,9 +29,13 @@ enum DoctorMsg {
 pub struct UpdateState {
     pub status: Mutex<String>,
     pub busy: AtomicBool,
-    /// A verified update sits next to the exe and should be swapped in.
+    /// A verified update sits next to the exe (version, tag).
+    pub pending: Mutex<Option<(updater::Version, String)>>,
+    /// Install `pending` now (automatic updates, or the user clicked Install).
     pub ready: AtomicBool,
     pub enabled: AtomicBool,
+    /// Tag of the last installed update (see `updater::already_tried`).
+    pub last_tag: Mutex<String>,
 }
 
 pub struct Controller {
@@ -93,6 +97,7 @@ impl Controller {
         }
         let update = Arc::new(UpdateState::default());
         update.enabled.store(cfg.auto_update, Relaxed);
+        update.last_tag.lock().clone_from(&cfg.last_update_tag);
         Self {
             cfg,
             engine: None,
@@ -552,22 +557,31 @@ impl Controller {
         let _ = std::thread::Builder::new().name("updater".into()).spawn(move || {
             std::thread::sleep(Duration::from_secs(45));
             loop {
-                if st.enabled.load(Relaxed) && !st.ready.load(Relaxed) {
-                    run_update_check(&st, &log);
+                if st.enabled.load(Relaxed) && st.pending.lock().is_none() {
+                    run_update_check(&st, &log, true);
                 }
-                if st.ready.load(Relaxed) {
-                    return;
+                if st.pending.lock().is_some() {
+                    return; // installed (or waiting to be) — nothing more to check this session
                 }
                 std::thread::sleep(updater::CHECK_INTERVAL);
             }
         });
     }
 
-    /// "Check now" from the window.
+    /// "Check now" from the window: installs only when automatic updates are on; otherwise a
+    /// found update waits for the user's "Install now".
     pub fn check_update_now(&self) {
         let st = self.update.clone();
         let log = self.log_tx.clone();
-        let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || run_update_check(&st, &log));
+        let install = self.cfg.auto_update;
+        let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || run_update_check(&st, &log, install));
+    }
+
+    /// "Install now" for an update found while automatic updates are off.
+    pub fn install_pending_update(&self) {
+        if self.update.pending.lock().is_some() {
+            self.update.ready.store(true, Relaxed);
+        }
     }
 
     pub fn set_auto_update(&mut self, on: bool) {
@@ -584,15 +598,25 @@ impl Controller {
     /// Swaps the verified update in and restarts into it. On success `quit` is set.
     pub fn install_update(&mut self) {
         self.update.ready.store(false, Relaxed);
+        let Some((version, tag)) = self.update.pending.lock().take() else { return };
         let paths = match updater::Paths::current() {
             Ok(p) => p,
             Err(e) => return self.log(format!("update: {e}")),
         };
+        self.log(format!("update: installing {version} ({tag})"));
+        // Remember the tag first: if this release's exe turns out older than its tag, the new
+        // process won't download and install it again in a loop.
+        let previous_tag = self.cfg.last_update_tag.clone();
+        if !tag.is_empty() {
+            self.cfg.last_update_tag = tag;
+        }
         let was_running = self.running();
-        self.stop(false); // keeps `was_running`, so the new version restores the engine
+        self.stop(false); // keeps `was_running` and saves, so the new version restores the engine
         if let Err(e) = updater::swap(&paths) {
             self.log(format!("update: {e}; staying on {}", updater::Version::current()));
             *self.update.status.lock() = format!("Install failed: {e}");
+            self.cfg.last_update_tag = previous_tag;
+            self.save();
             if was_running {
                 self.start();
             }
@@ -611,6 +635,8 @@ impl Controller {
                 // roll back so the next launch still works
                 let _ = std::fs::rename(&paths.exe, &paths.new);
                 let _ = std::fs::rename(&paths.old, &paths.exe);
+                self.cfg.last_update_tag = previous_tag;
+                self.save();
                 self.log(format!("update: could not start the new version ({e}); rolled back"));
                 if was_running {
                     self.start();
@@ -619,12 +645,52 @@ impl Controller {
         }
     }
 
+    /// Debug builds only (`--update-from-file <exe>`): stages a local signed exe as if it had
+    /// been downloaded, so the swap + restart + single-instance handoff can be tested end to end.
+    /// The signature check is the same one the real updater uses.
+    #[cfg(debug_assertions)]
+    pub fn stage_local_update(&mut self, file: &std::path::Path) {
+        let staged = updater::Paths::current().and_then(|p| {
+            std::fs::copy(file, &p.new).map_err(|e| format!("cannot stage {}: {e}", file.display()))?;
+            updater::verify_signer(&p.new).inspect_err(|_| {
+                let _ = std::fs::remove_file(&p.new);
+            })
+        });
+        match staged {
+            Ok(thumb) => {
+                self.log(format!("update test: staged {} (signer {thumb})", file.display()));
+                *self.update.pending.lock() = Some((updater::Version(99, 0, 0), String::new()));
+                self.update.ready.store(true, Relaxed);
+                crate::tray::wake();
+            }
+            Err(e) => self.log(format!("update test: rejected: {e}")),
+        }
+    }
+
+    /// `--verify-startup`: creates, checks and removes the logon task, then restores the
+    /// original state (verifies "the option adds and removes the task cleanly").
+    pub fn verify_startup_task(&mut self) {
+        let before = startup::is_enabled();
+        let created = startup::enable();
+        let present = startup::is_enabled();
+        let removed = startup::disable();
+        let gone = !startup::is_enabled();
+        self.log(format!(
+            "startup task test: before={before} create={created:?} present_after_create={present} remove={removed:?} gone_after_remove={gone}"
+        ));
+        if before {
+            let _ = startup::enable();
+        }
+        self.autostart = startup::is_enabled();
+    }
+
     /// `--check-update`: checks, downloads and verifies synchronously, logging the outcome,
     /// but never installs (used to test the update path).
     pub fn check_update_blocking(&self) {
         let log = |s: String| self.log(s);
-        match updater::Paths::current().and_then(|p| updater::prepare(&p, &log).map(|v| (p, v))) {
-            Ok((p, Some(v))) => {
+        let last = self.cfg.last_update_tag.clone();
+        match updater::Paths::current().and_then(|p| updater::prepare(&p, &last, &log).map(|v| (p, v))) {
+            Ok((p, Some((v, _)))) => {
                 self.log(format!("update check: {v} downloaded and verified (not installed in check mode)"));
                 let _ = std::fs::remove_file(p.new);
             }
@@ -634,7 +700,7 @@ impl Controller {
     }
 }
 
-fn run_update_check(st: &UpdateState, log: &Sender<String>) {
+fn run_update_check(st: &UpdateState, log: &Sender<String>, install: bool) {
     if st.busy.swap(true, Relaxed) {
         return;
     }
@@ -642,13 +708,19 @@ fn run_update_check(st: &UpdateState, log: &Sender<String>) {
         let _ = log.try_send(s);
     };
     *st.status.lock() = "Checking GitHub…".into();
-    let outcome = updater::Paths::current().and_then(|p| updater::prepare(&p, &say));
+    let last = st.last_tag.lock().clone();
+    let outcome = updater::Paths::current().and_then(|p| updater::prepare(&p, &last, &say));
     let now = local_time();
     *st.status.lock() = match outcome {
-        Ok(Some(v)) => {
-            st.ready.store(true, Relaxed);
-            crate::tray::wake();
-            format!("Installing {v}…")
+        Ok(Some((v, tag))) => {
+            *st.pending.lock() = Some((v, tag));
+            if install {
+                st.ready.store(true, Relaxed);
+                crate::tray::wake();
+                format!("Installing {v}…")
+            } else {
+                format!("{v} is downloaded and verified; click Install now")
+            }
         }
         Ok(None) => format!("Up to date ({}), checked {now}", updater::Version::current()),
         Err(e) => {
@@ -673,10 +745,13 @@ fn local_time() -> String {
 fn describe_dns(s: &sysdns::Snapshot) -> String {
     let fmt = |v: Vec<std::net::IpAddr>| if v.is_empty() { "automatic".to_string() } else { v.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ") };
     let enc = if s.is_cloudflare_doh() {
-        "encrypted (DoH on for all servers)".to_string()
+        "DoH On (automatic) for all four servers".to_string()
+    } else if s.doh.is_empty() {
+        "no DoH settings".into()
     } else {
-        let on = s.doh.iter().filter(|e| e.flags & 1 == 1).count();
-        if on == 0 { "not encrypted".into() } else { format!("encrypted for {on} of {} servers", s.doh.len().max(on)) }
+        let others: Vec<String> =
+            s.doh.iter().filter(|e| e.flags != sysdns::DOH_FLAGS_ON).map(|e| format!("{} flags={}", e.server, e.flags)).collect();
+        format!("DoH On (automatic) for {} of {}; {}", s.doh_auto_count(), s.doh.len(), others.join(", "))
     };
     format!("{}: IPv4 {} · IPv6 {} · {}", s.alias, fmt(s.v4_servers()), fmt(s.v6_servers()), enc)
 }
@@ -702,13 +777,19 @@ fn probe_now(resolvers: &[std::net::SocketAddr], stats: &Stats, ctx: ProbeCtx) -
         }
     }
     let own0 = stats.selftest_matched.load(Relaxed);
+    let un0 = stats.unattributed.load(Relaxed);
     let m0 = stats.matched.load(Relaxed);
     let d0 = stats.desync_sent.load(Relaxed);
     let p = selftest::run(resolvers);
+    let desynced = stats.desync_sent.load(Relaxed) > d0;
     let worked = if ctx.tracking {
-        stats.selftest_matched.load(Relaxed) > own0 && stats.desync_sent.load(Relaxed) > d0
+        // the probe's own handshake was matched; if the tracker missed its connect event,
+        // an unattributed match during the probe is the next best evidence
+        let own = stats.selftest_matched.load(Relaxed) > own0;
+        let unattributed = stats.unattributed.load(Relaxed) > un0;
+        desynced && (own || unattributed)
     } else {
-        stats.matched.load(Relaxed) > m0 && stats.desync_sent.load(Relaxed) > d0
+        stats.matched.load(Relaxed) > m0 && desynced
     };
     (p, worked)
 }

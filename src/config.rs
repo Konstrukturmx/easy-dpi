@@ -67,8 +67,10 @@ pub struct Config {
 
     /// Check GitHub for a newer signed release and install it automatically.
     pub auto_update: bool,
-    /// Target host names learned at runtime (endpoint discovery), pinned by the DNS fix.
+    /// Target host names learned at runtime (endpoint discovery, most recent first), pinned by the DNS fix.
     pub learned_hosts: Vec<String>,
+    /// Release tag of the last update installed (guards against a release whose exe is older than its tag).
+    pub last_update_tag: String,
 }
 
 impl Default for Config {
@@ -100,6 +102,7 @@ impl Default for Config {
             target_path: String::new(),
             auto_update: true,
             learned_hosts: Vec::new(),
+            last_update_tag: String::new(),
         }
     }
 }

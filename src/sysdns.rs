@@ -69,8 +69,14 @@ impl Snapshot {
         let have: Vec<IpAddr> = self.v4_servers().into_iter().chain(self.v6_servers()).collect();
         want.iter().all(|w| have.contains(w))
             && CLOUDFLARE.iter().all(|(fam, ip, _)| {
-                self.doh.iter().any(|e| e.family == *fam && e.server == *ip && e.flags & 1 == 1)
+                self.doh.iter().any(|e| e.family == *fam && e.server == *ip && e.flags == DOH_FLAGS_ON)
             })
+    }
+
+    /// How many configured DoH servers carry exactly the "On (automatic template)" flags.
+    /// Other values are reported as-is: their meaning isn't documented.
+    pub fn doh_auto_count(&self) -> usize {
+        self.doh.iter().filter(|e| e.flags == DOH_FLAGS_ON).count()
     }
 
     /// Rejects anything that isn't a well-formed value before it is put into a script.
@@ -178,10 +184,13 @@ fn script_header(guid: &str) -> String {
 
 fn set_doh_line(family: &str, server: &str, flags: u64, template: &str) -> String {
     let key = format!("(Join-Path $base {})", ps_quote(&format!(r"{family}\{server}")));
-    let mut s = format!("$k = {key}\nif (-not (Test-Path $k)) {{ New-Item -Path $k -Force | Out-Null }}\n");
-    s.push_str(&format!("New-ItemProperty -Path $k -Name DohFlags -PropertyType QWord -Value {flags} -Force | Out-Null\n"));
+    let mut s = format!("$k = {key}\nif (-not (Test-Path -LiteralPath $k)) {{ New-Item -Path $k -Force | Out-Null }}\n");
+    s.push_str(&format!("New-ItemProperty -LiteralPath $k -Name DohFlags -PropertyType QWord -Value {flags} -Force | Out-Null\n"));
     if !template.is_empty() {
-        s.push_str(&format!("New-ItemProperty -Path $k -Name DohTemplate -PropertyType String -Value {} -Force | Out-Null\n", ps_quote(template)));
+        s.push_str(&format!(
+            "New-ItemProperty -LiteralPath $k -Name DohTemplate -PropertyType String -Value {} -Force | Out-Null\n",
+            ps_quote(template)
+        ));
     }
     s
 }
@@ -206,7 +215,10 @@ pub fn restore_script(backup: &Snapshot) -> Result<String, String> {
     backup.validate()?;
     let mut s = script_header(&backup.guid);
     for (fam, ip, _) in CLOUDFLARE {
-        s.push_str(&format!("Remove-Item -Path (Join-Path $base {}) -Recurse -ErrorAction SilentlyContinue\n", ps_quote(&format!(r"{fam}\{ip}"))));
+        s.push_str(&format!(
+            "Remove-Item -LiteralPath (Join-Path $base {}) -Recurse -ErrorAction SilentlyContinue\n",
+            ps_quote(&format!(r"{fam}\{ip}"))
+        ));
     }
     for e in &backup.doh {
         s.push_str(&set_doh_line(&e.family, &e.server, e.flags, &e.template));
@@ -378,7 +390,7 @@ mod tests {
         assert!(s.contains(&format!(r"InterfaceSpecificParameters\{GUID}\DohInterfaceSettings'")));
         assert!(s.contains("Clear-DnsClientCache"));
         // existing keys are never recreated (New-Item -Force on a registry key would wipe it)
-        assert!(s.contains("if (-not (Test-Path $k)) { New-Item"));
+        assert!(s.contains("if (-not (Test-Path -LiteralPath $k)) { New-Item"));
     }
 
     #[test]

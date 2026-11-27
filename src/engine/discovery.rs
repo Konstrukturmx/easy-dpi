@@ -9,7 +9,7 @@
 //!   target domains is ever changed automatically.
 
 use super::domains::DomainSet;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
 pub const MAX_NAMES: usize = 256;
 pub const MAX_CANDIDATES: usize = 64;
@@ -37,38 +37,42 @@ pub fn normalize(raw: &[u8]) -> Option<String> {
 
 #[derive(Debug, Default, Clone)]
 pub struct Discovery {
-    names: BTreeSet<String>,
+    /// name -> last-seen tick (higher = more recent)
+    names: HashMap<String, u64>,
+    tick: u64,
     candidates: BTreeMap<String, u32>,
 }
 
 impl Discovery {
-    /// Starts from previously learned names, keeping only valid target names.
+    /// Starts from previously learned names (most recent first), keeping only valid target names.
     pub fn with_seed(seed: &[String], domains: &DomainSet) -> Self {
         let mut d = Self::default();
-        for s in seed {
-            if d.names.len() >= MAX_NAMES {
-                break;
-            }
+        // oldest first, so the first seed entry ends up the most recent
+        for s in seed.iter().take(MAX_NAMES).rev() {
             if let Some(n) = normalize(s.as_bytes())
                 && domains.matches(&n)
             {
-                d.names.insert(n);
+                d.touch(n);
             }
         }
         d
     }
 
-    /// Records a target host name. Returns the name if it was new.
+    fn touch(&mut self, name: String) -> bool {
+        self.tick += 1;
+        let is_new = self.names.insert(name, self.tick).is_none();
+        if self.names.len() > MAX_NAMES
+            && let Some(oldest) = self.names.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone())
+        {
+            self.names.remove(&oldest); // forget the least recently seen
+        }
+        is_new
+    }
+
+    /// Records a target host name (refreshing its recency). Returns the name if it was new.
     pub fn learn_target(&mut self, raw: &[u8]) -> Option<String> {
-        if self.names.len() >= MAX_NAMES {
-            return None;
-        }
         let n = normalize(raw)?;
-        if self.names.contains(&n) {
-            return None;
-        }
-        self.names.insert(n.clone());
-        Some(n)
+        self.touch(n.clone()).then_some(n)
     }
 
     /// Records a non-target host name used by the target app. Returns it the first time.
@@ -85,8 +89,11 @@ impl Discovery {
         Some(n)
     }
 
+    /// Known target names, most recently seen first.
     pub fn names(&self) -> Vec<String> {
-        self.names.iter().cloned().collect()
+        let mut v: Vec<(&String, &u64)> = self.names.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        v.into_iter().map(|(k, _)| k.clone()).collect()
     }
 
     /// Candidates, most used first.
@@ -96,9 +103,9 @@ impl Discovery {
         v
     }
 
-    /// Learned names worth pinning in the hosts file besides `already` (up to `limit`).
+    /// The most recently seen learned names besides `already` (up to `limit`), for the hosts file.
     pub fn pin_list(&self, already: &[&str], limit: usize) -> Vec<String> {
-        self.names.iter().filter(|n| !already.contains(&n.as_str())).take(limit).cloned().collect()
+        self.names().into_iter().filter(|n| !already.contains(&n.as_str())).take(limit).collect()
     }
 
     pub fn forget_candidate(&mut self, name: &str) {
@@ -124,22 +131,28 @@ mod tests {
     }
 
     #[test]
-    fn targets_are_learned_once_and_bounded() {
+    fn targets_are_learned_once_and_bounded_by_recency() {
         let mut d = Discovery::default();
         assert_eq!(d.learn_target(b"Frankfurt1.discord.media"), Some("frankfurt1.discord.media".into()));
         assert_eq!(d.learn_target(b"frankfurt1.discord.media."), None, "already known");
         for i in 0..MAX_NAMES + 10 {
             d.learn_target(format!("v{i}.discord.media").as_bytes());
+            if i == 5 {
+                d.learn_target(b"frankfurt1.discord.media"); // still in use: stays fresh
+            }
         }
-        assert_eq!(d.names().len(), MAX_NAMES);
+        let names = d.names();
+        assert_eq!(names.len(), MAX_NAMES);
+        assert_eq!(names[0], format!("v{}.discord.media", MAX_NAMES + 9), "most recent first");
+        assert!(!names.contains(&"v0.discord.media".to_string()), "the least recently seen are forgotten");
     }
 
     #[test]
-    fn seed_keeps_only_valid_target_names() {
+    fn seed_keeps_only_valid_target_names_in_order() {
         let dom = DomainSet::new(&[]);
         let seed: Vec<String> = ["frankfurt1.discord.media", "evil.example.com", "bad name.discord.com", "CDN.discordapp.com"].map(String::from).into();
         let d = Discovery::with_seed(&seed, &dom);
-        assert_eq!(d.names(), vec!["cdn.discordapp.com".to_string(), "frankfurt1.discord.media".to_string()]);
+        assert_eq!(d.names(), vec!["frankfurt1.discord.media".to_string(), "cdn.discordapp.com".to_string()]);
     }
 
     #[test]
@@ -162,9 +175,9 @@ mod tests {
     #[test]
     fn pin_list_skips_already_pinned_names() {
         let mut d = Discovery::default();
-        d.learn_target(b"discord.com");
         d.learn_target(b"a.discord.media");
         d.learn_target(b"b.discord.media");
-        assert_eq!(d.pin_list(&["discord.com"], 1), vec!["a.discord.media".to_string()]);
+        d.learn_target(b"discord.com");
+        assert_eq!(d.pin_list(&["discord.com"], 1), vec!["b.discord.media".to_string()], "most recent unpinned name");
     }
 }

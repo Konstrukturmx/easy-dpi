@@ -254,6 +254,12 @@ impl<'a> Gui<'a> {
                 if ui.add_enabled(!busy, egui::Button::new("Check now")).clicked() {
                     self.ctl.check_update_now();
                 }
+                if self.ctl.update.pending.lock().is_some()
+                    && !self.ctl.update.ready.load(Relaxed)
+                    && ui.button("Install now").on_hover_text("Restarts easy-dpi into the new version.").clicked()
+                {
+                    self.ctl.install_pending_update();
+                }
                 let status = self.ctl.update.status.lock().clone();
                 ui.label(if status.is_empty() { "Not checked yet this session.".into() } else { status });
             });
