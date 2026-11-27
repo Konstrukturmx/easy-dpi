@@ -9,7 +9,7 @@
 
   Outputs in dist\:
     easy-dpi.exe                       the signed exe (upload as a release asset: the auto-updater downloads this)
-    easy-dpi-<ver>-win-x64.zip         exe + README + licences
+    easy-dpi-<ver>-win-x64.zip         exe + README (with screenshots) + CHANGELOG + licences
     easy-dpi-<ver>-source.zip          the committed source (git archive)
     SHA256SUMS.txt                     hashes of the three files above
 
@@ -92,8 +92,12 @@ $name = "easy-dpi-$version-win-x64"
 $stage = Join-Path $dist $name
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $stage 'licenses') | Out-Null
-Copy-Item $exe, README.md, LICENSE $stage
+Copy-Item $exe, README.md, CHANGELOG.md, LICENSE $stage
 Copy-Item licenses\* (Join-Path $stage 'licenses')
+if (Test-Path docs\images) {   # the README's screenshots
+    New-Item -ItemType Directory -Force (Join-Path $stage 'docs\images') | Out-Null
+    Copy-Item docs\images\* (Join-Path $stage 'docs\images')
+}
 $zip = Join-Path $dist "$name.zip"
 Remove-Item $zip -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path "$stage\*" -DestinationPath $zip

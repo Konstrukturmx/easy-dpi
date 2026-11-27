@@ -28,6 +28,7 @@ pub fn run(ctl: &mut Controller, tray: &Tray) {
         "easy-dpi",
         options,
         Box::new(|cc| {
+            add_symbol_font(&cc.egui_ctx);
             tray::set_egui_ctx(Some(cc.egui_ctx.clone()));
             Ok(Box::new(Gui::new(ctl, tray)))
         }),
@@ -36,6 +37,21 @@ pub fn run(ctl: &mut Controller, tray: &Tray) {
     if let Err(e) = result {
         ctl.error = Some(format!("window error: {e}"));
     }
+}
+
+/// egui's built-in fonts lack symbols the window uses (● ✔ ⚠ ✖ ⚙), which then render as empty
+/// boxes. Windows' own Segoe UI Symbol is added as a fallback for both font families. It's read
+/// from disk only while the window is open, so nothing extra is embedded in the exe. If the font
+/// is missing, the built-in fonts are kept as they are.
+fn add_symbol_font(ctx: &egui::Context) {
+    let windir = std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from);
+    let Ok(bytes) = std::fs::read(windir.join("Fonts").join("seguisym.ttf")) else { return };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("segoe-ui-symbol".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("segoe-ui-symbol".into());
+    }
+    ctx.set_fonts(fonts);
 }
 
 struct Gui<'a> {
@@ -415,7 +431,7 @@ impl<'a> Gui<'a> {
             ui.strong("Diagnostics");
             ui.add_enabled_ui(!self.ctl.doctor_busy, |ui| {
                 if ui
-                    .button("🩺 Fix the target automatically")
+                    .button("⚙ Fix the target automatically")
                     .on_hover_text(
                         "Tests whether the target gets through, and if not, turns on the DNS fix and tries each preset \
                          until it works. Changes only easy-dpi's own settings, never Kaspersky's.",
