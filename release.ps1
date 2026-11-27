@@ -25,7 +25,11 @@ param(
     [string]$TimestampUrl = 'http://timestamp.digicert.com',
     [string]$CertSubject = 'CN=discord-dpi test signing'
 )
-$ErrorActionPreference = 'Stop'
+# Cmdlet failures stop the script. Native tools (cargo, signtool, git) are judged by their exit
+# code only: with 'Stop' as the global preference, Windows PowerShell 5.1 turns their ordinary
+# stderr progress output ("Compiling ...") into a terminating error whenever output is redirected.
+$ErrorActionPreference = 'Continue'
+$PSDefaultParameterValues = @{ '*:ErrorAction' = 'Stop' }
 Set-Location $PSScriptRoot
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
