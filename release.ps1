@@ -52,12 +52,23 @@ if (-not $SkipSign) {
         Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
     if (-not $signtool) { throw 'signtool.exe not found: install the Windows 10/11 SDK' }
 
+    # An antivirus usually scans a freshly linked exe and holds it open for a few seconds
+    # ("The file is being used by another process"), so signing is retried for up to ~60 s.
+    function Invoke-Sign([string[]]$signArgs) {
+        for ($i = 1; $i -le 12; $i++) {
+            & $signtool.FullName sign @signArgs $exe
+            if (-not $LASTEXITCODE) { return }
+            Write-Host "signing attempt $i failed; retrying in 5 s"
+            Start-Sleep -Seconds 5
+        }
+        throw 'signing failed'
+    }
     if ($PfxPath) {
         $pw = Read-Host 'PFX password' -AsSecureString
         $ptr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($pw)
         try {
             $plain = [Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
-            & $signtool.FullName sign /fd SHA256 /f $PfxPath /p $plain /tr $TimestampUrl /td SHA256 /d easy-dpi $exe
+            Invoke-Sign @('/fd', 'SHA256', '/f', $PfxPath, '/p', $plain, '/tr', $TimestampUrl, '/td', 'SHA256', '/d', 'easy-dpi')
         } finally {
             [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr)
             $plain = $null
@@ -66,9 +77,8 @@ if (-not $SkipSign) {
         $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
             Where-Object Subject -eq $CertSubject | Sort-Object NotAfter -Descending | Select-Object -First 1
         if (-not $cert) { throw "No code-signing certificate '$CertSubject' in CurrentUser\My (the updater pins its thumbprint)." }
-        & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint /s My /tr $TimestampUrl /td SHA256 /d easy-dpi $exe
+        Invoke-Sign @('/fd', 'SHA256', '/sha1', $cert.Thumbprint, '/s', 'My', '/tr', $TimestampUrl, '/td', 'SHA256', '/d', 'easy-dpi')
     }
-    if ($LASTEXITCODE) { throw 'signing failed' }
     $sig = Get-AuthenticodeSignature $exe
     $thumb = $sig.SignerCertificate.Thumbprint
     Write-Host "Signature: $($sig.Status) ($($sig.SignerCertificate.Subject), $thumb); timestamped: $([bool]$sig.TimeStamperCertificate)"
