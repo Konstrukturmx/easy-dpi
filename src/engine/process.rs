@@ -6,7 +6,8 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 /// Executables whose connections count as the target (case-insensitive file names).
-pub const TARGET_PROCESSES: &[&str] = &["discord.exe", "discordptb.exe", "discordcanary.exe", "update.exe"];
+pub const TARGET_PROCESSES: &[&str] =
+    &["discord.exe", "discordptb.exe", "discordcanary.exe", "discorddevelopment.exe", "update.exe"];
 
 /// `update.exe` is a generic name, so it only counts inside a target install folder.
 pub fn is_target_image(path: &str) -> bool {
@@ -26,9 +27,20 @@ pub struct ConnKey {
     pub remote_port: u16,
 }
 
+/// Who opened a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// One of the target app's executables.
+    Target,
+    /// Any other program (a browser tab on the target's site, ...).
+    Other,
+    /// easy-dpi itself: the self-test's probe connections.
+    SelfTest,
+}
+
 #[derive(Default)]
 pub struct Owners {
-    conns: HashMap<ConnKey, (bool, Instant)>,
+    conns: HashMap<ConnKey, (Owner, Instant)>,
 }
 
 const MAX_CONNS: usize = 50_000;
@@ -36,6 +48,10 @@ const STALE: Duration = Duration::from_secs(600);
 
 impl Owners {
     pub fn connected(&mut self, key: ConnKey, is_target: bool) {
+        self.connected_as(key, if is_target { Owner::Target } else { Owner::Other });
+    }
+
+    pub fn connected_as(&mut self, key: ConnKey, owner: Owner) {
         if self.conns.len() >= MAX_CONNS {
             let now = Instant::now();
             self.conns.retain(|_, (_, t)| now.duration_since(*t) < STALE);
@@ -43,16 +59,22 @@ impl Owners {
                 self.conns.clear();
             }
         }
-        self.conns.insert(key, (is_target, Instant::now()));
+        self.conns.insert(key, (owner, Instant::now()));
     }
 
     pub fn closed(&mut self, key: &ConnKey) {
         self.conns.remove(key);
     }
 
-    /// `Some(true)` = opened by the target, `Some(false)` = another app, `None` = never seen.
+    /// `None` = never seen.
+    pub fn owner(&self, key: &ConnKey) -> Option<Owner> {
+        self.conns.get(key).map(|(o, _)| *o)
+    }
+
+    /// `Some(true)` = opened by the target (or the self-test, which must pass app-only mode
+    /// to test it), `Some(false)` = another app, `None` = never seen.
     pub fn owner_is_target(&self, key: &ConnKey) -> Option<bool> {
-        self.conns.get(key).map(|(d, _)| *d)
+        self.owner(key).map(|o| o != Owner::Other)
     }
 }
 
@@ -125,6 +147,17 @@ mod tests {
         assert_eq!(o.owner_is_target(&k), Some(true));
         o.closed(&k);
         assert_eq!(o.owner_is_target(&k), None);
+    }
+
+    #[test]
+    fn self_test_connections_pass_app_only_but_are_not_the_app() {
+        let k = ConnKey { local_port: 50001, remote: "162.159.1.1".parse().unwrap(), remote_port: 443 };
+        let mut o = Owners::default();
+        o.connected_as(k, Owner::SelfTest);
+        assert_eq!(o.owner(&k), Some(Owner::SelfTest));
+        assert_eq!(o.owner_is_target(&k), Some(true));
+        o.connected(k, false);
+        assert_eq!(o.owner_is_target(&k), Some(false));
     }
 
     #[test]

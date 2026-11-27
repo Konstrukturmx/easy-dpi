@@ -11,6 +11,7 @@
 //! Every diverted non-target packet is sent back byte-for-byte. Sniffed packets are copies.
 
 pub mod desync;
+pub mod discovery;
 pub mod dns;
 mod dnsproxy;
 pub mod domains;
@@ -57,6 +58,14 @@ pub struct Stats {
     pub skipped_not_app: AtomicU64,
     pub matched: AtomicU64,
     pub matched_by_ip: AtomicU64,
+    /// Target host name opened by a known process that is NOT the target app (e.g. a browser tab)
+    pub matched_other_app: AtomicU64,
+    /// Target host names seen for the first time (endpoint discovery)
+    pub discovered: AtomicU64,
+    /// Target handshakes from easy-dpi's own self-test probes (proves the probe was desynced)
+    pub selftest_matched: AtomicU64,
+    /// Rounds the hosts-file DNS fix has completed since Start (0 = not pinned yet)
+    pub hosts_rounds: AtomicU64,
     pub desync_sent: AtomicU64,
     pub dns_redirected: AtomicU64,
     pub dns_restored: AtomicU64,
@@ -69,13 +78,15 @@ impl Stats {
     pub fn summary(&self) -> String {
         let n = |a: &AtomicU64| a.load(Relaxed);
         format!(
-            "stats: hellos={} passed={} matched={} by_ip={} not_app={} held={} hold_timeouts={} desync_pkts={} \
-             other_passed={} dns_redirected={} dns_answered={} dns_failed={} errors={}",
+            "stats: hellos={} passed={} matched={} by_ip={} other_app={} not_app={} discovered={} held={} hold_timeouts={} \
+             desync_pkts={} other_passed={} dns_redirected={} dns_answered={} dns_failed={} errors={}",
             n(&self.hellos),
             n(&self.passed),
             n(&self.matched),
             n(&self.matched_by_ip),
+            n(&self.matched_other_app),
             n(&self.skipped_not_app),
+            n(&self.discovered),
             n(&self.held),
             n(&self.hold_timeouts),
             n(&self.desync_sent),
@@ -97,6 +108,10 @@ impl Stats {
             &self.skipped_not_app,
             &self.matched,
             &self.matched_by_ip,
+            &self.matched_other_app,
+            &self.discovered,
+            &self.selftest_matched,
+            &self.hosts_rounds,
             &self.desync_sent,
             &self.dns_redirected,
             &self.dns_restored,
@@ -125,6 +140,9 @@ struct Shared {
     hops: RwLock<HashMap<IpAddr, u8>>,
     book: RwLock<dns::IpBook>,
     owners: RwLock<process::Owners>,
+    /// Whether the socket tracker is feeding `owners` (always tried; required in app-only mode).
+    tracking: AtomicBool,
+    discovery: parking_lot::Mutex<discovery::Discovery>,
 }
 
 impl Shared {
@@ -171,9 +189,17 @@ fn open(name: &str, filter: &str, priority: i16, flags: WinDivertFlags) -> Resul
 impl Engine {
     pub fn start(cfg: Config, stats: Arc<Stats>, log: Sender<String>) -> Result<Self, String> {
         stats.reset();
+        // The fake hello's host name ends up in a packet; keep it a short, valid name.
+        let fake_sni = cfg.fake_sni.trim().to_ascii_lowercase();
+        let fake_sni_ok = discovery::valid_hostname(&fake_sni);
+        let fake_sni = if fake_sni_ok { fake_sni } else { Config::default().fake_sni };
+        let domains = DomainSet::new(&cfg.extra_domains);
+        let discovery = discovery::Discovery::with_seed(&cfg.learned_hosts, &domains);
         let shared = Arc::new(Shared {
-            domains: DomainSet::new(&cfg.extra_domains),
-            fake: tls::fake_client_hello(&cfg.fake_sni),
+            domains,
+            discovery: parking_lot::Mutex::new(discovery),
+            tracking: AtomicBool::new(false),
+            fake: tls::fake_client_hello(&fake_sni),
             cfg,
             stats,
             log,
@@ -184,17 +210,23 @@ impl Engine {
             owners: RwLock::new(process::Owners::default()),
         });
         let c = &shared.cfg;
+        if !fake_sni_ok {
+            shared.log(format!("fake host {:?} isn't a valid host name; using {}", c.fake_sni, Config::default().fake_sni));
+        }
         let sniff = WinDivertFlags::new().set_sniff().set_recv_only();
 
         // Open every handle before starting threads, so a failure leaves nothing running.
         // Sniffers and the socket tracker open first so their data is there when hellos arrive.
-        let socket_h = if c.app_only {
-            Some(
-                WinDivert::socket(filters::SOCKET, 100, WinDivertFlags::new().set_sniff())
-                    .map_err(|e| open_err("Target-app tracker", e))?,
-            )
-        } else {
-            None
+        // The socket tracker (connect/close events, sniff only) tells which process opened each
+        // connection. App-only mode needs it; otherwise it only feeds the isolation audit and
+        // endpoint discovery, so a failure to open it is logged, not fatal.
+        let socket_h = match WinDivert::socket(filters::SOCKET, 100, WinDivertFlags::new().set_sniff()) {
+            Ok(h) => Some(h),
+            Err(e) if c.app_only => return Err(open_err("Target-app tracker", e)),
+            Err(e) => {
+                shared.log(format!("process tracker unavailable ({e}); isolation audit limited"));
+                None
+            }
         };
         let synack_h =
             if c.fake_low_ttl && c.auto_ttl { Some(open("SYN-ACK sniffer", filters::SYNACK, 100, sniff)?) } else { None };
@@ -216,6 +248,7 @@ impl Engine {
 
         let mut engine = Engine { shared: shared.clone(), shutdowns: Vec::new(), threads: Vec::new() };
         if let Some(h) = socket_h {
+            shared.tracking.store(true, Relaxed);
             engine.shutdowns.push(h.shutdown_handle());
             engine.spawn("socket", move |sh| socket_thread(h, sh));
         }
@@ -238,7 +271,11 @@ impl Engine {
             engine.spawn("hosts", move |sh| hosts_thread(&sh, &res));
         }
         engine.shutdowns.push(tls_h.shutdown_handle());
-        engine.spawn("tls", move |sh| tls_thread(tls_h, sh));
+        let tls_h = Arc::new(tls_h);
+        let holds = Arc::new(Holds::default());
+        let (h2, holds2) = (tls_h.clone(), holds.clone());
+        engine.spawn("tls", move |sh| tls_thread(&tls_h, &sh, &holds));
+        engine.spawn("hold-timer", move |sh| hold_timer(&h2, &sh, &holds2));
         if c.verbose_log {
             engine.spawn("stats", |sh| {
                 let mut ticks = 0u32;
@@ -316,7 +353,8 @@ impl Engine {
         }
         // Always remove our hosts block (idempotent; also clears any block a hard kill left).
         match hostsfile::remove() {
-            Ok(()) => flush_dns_cache(&self.shared),
+            Ok(true) => flush_dns_cache(&self.shared),
+            Ok(false) => {}
             Err(e) => self.shared.log(format!("could not clean the hosts file: {e}")),
         }
         self.shared.log(self.shared.stats.summary());
@@ -325,6 +363,25 @@ impl Engine {
 
     pub fn learned_target_ips(&self) -> usize {
         self.shared.book.read().target_count()
+    }
+
+    /// Target host names known so far (seed + discovered this run).
+    pub fn discovered_names(&self) -> Vec<String> {
+        self.shared.discovery.lock().names()
+    }
+
+    /// Non-target host names the target app connected to, most used first.
+    pub fn candidates(&self) -> Vec<(String, u32)> {
+        self.shared.discovery.lock().candidates()
+    }
+
+    pub fn forget_candidate(&self, name: &str) {
+        self.shared.discovery.lock().forget_candidate(name);
+    }
+
+    /// Whether connections can be attributed to processes (isolation audit, candidates).
+    pub fn tracking_processes(&self) -> bool {
+        self.shared.tracking.load(Relaxed)
     }
 }
 
@@ -397,41 +454,78 @@ fn send_edited(wd: &Divert, sh: &Shared, address: &Addr, data: Vec<u8>) {
 
 // ---------------------------------------------------------------- TLS
 
-fn tls_thread(wd: Divert, sh: Arc<Shared>) {
+/// Held hellos, shared by the TLS receive thread and the hold timer.
+///
+/// The receive thread blocks in a plain `recv`. (The crate's timed `recv_wait` cancels the
+/// overlapped read on timeout without waiting for it, so a packet completing at that moment
+/// is lost and the kernel can write into freed memory; it isn't used.) Hold deadlines are
+/// served by a separate timer thread sleeping on a condvar: 0% CPU while nothing is held.
+#[derive(Default)]
+struct Holds {
+    table: parking_lot::Mutex<HoldTable<Addr>>,
+    wake: parking_lot::Condvar,
+}
+
+fn tls_thread(wd: &Divert, sh: &Shared, holds: &Holds) {
     let mut buf = vec![0u8; 0xFFFF + 40];
-    let mut holds: HoldTable<Addr> = HoldTable::default();
     let mut errors = ErrorBudget::default();
     loop {
-        // Block indefinitely unless a hello is held; then wake up for its deadline.
-        let res = match holds.next_deadline() {
-            None => wd.recv(&mut buf).map(Some),
-            Some(deadline) => {
-                let ms = deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, 1000) as u32;
-                wd.recv_wait(&mut buf, ms)
-            }
-        };
-        match res {
-            Ok(Some(pkt)) => {
+        match wd.recv(&mut buf) {
+            Ok(pkt) => {
                 errors.ok();
-                on_tls_packet(&wd, &sh, pkt, &mut holds);
+                let mut t = holds.table.lock();
+                let was_empty = t.is_empty();
+                on_tls_packet(wd, sh, pkt, &mut t);
+                // all holds last equally long, so the timer only needs a nudge for the first one
+                if was_empty && !t.is_empty() {
+                    holds.wake.notify_one();
+                }
             }
-            Ok(None) => {}
             Err(WinDivertError::Recv(WinDivertRecvError::NoData)) => break,
             Err(e) => {
-                if !errors.failed(&sh, "tls", &e) {
+                if !errors.failed(sh, "tls", &e) {
                     break;
                 }
             }
         }
-        if !holds.is_empty() {
-            for h in holds.expire(Instant::now()) {
-                inc(&sh.stats.hold_timeouts);
-                release(&wd, &sh, h);
+    }
+    let mut t = holds.table.lock();
+    for h in t.drain() {
+        release(wd, sh, h);
+    }
+    holds.wake.notify_all();
+    drop(t);
+    stop_capturing_if_still_running(wd, sh, "tls");
+}
+
+/// A divert handle whose worker gave up (error budget) would keep queueing — i.e. dropping —
+/// every matching packet until Stop. Shut its receive side so that traffic flows normally.
+fn stop_capturing_if_still_running(wd: &Divert, sh: &Shared, name: &str) {
+    if sh.running.load(Relaxed) {
+        let _ = wd.shutdown_handle().shutdown_recv();
+        sh.log(format!("{name}: handler stopped after repeated errors; that traffic now flows unchanged"));
+    }
+}
+
+/// Releases held hellos whose second packet never came (unchanged unless they match by IP).
+fn hold_timer(wd: &Divert, sh: &Shared, holds: &Holds) {
+    let mut t = holds.table.lock();
+    while sh.running.load(Relaxed) {
+        match t.next_deadline() {
+            // nothing held: sleep until the receive thread holds something (1 s cap so Stop is seen)
+            None => {
+                holds.wake.wait_for(&mut t, Duration::from_secs(1));
+            }
+            Some(deadline) => {
+                if deadline > Instant::now() {
+                    holds.wake.wait_until(&mut t, deadline);
+                }
+                for h in t.expire(Instant::now()) {
+                    inc(&sh.stats.hold_timeouts);
+                    release(wd, sh, h);
+                }
             }
         }
-    }
-    for h in holds.drain() {
-        release(&wd, &sh, h);
     }
 }
 
@@ -506,8 +600,27 @@ fn release(wd: &Divert, sh: &Shared, h: Held<Addr>) {
 }
 
 fn is_target(sh: &Shared, p: &Parsed, payload: &[u8], hello: &tls::Hello) -> bool {
-    let by_name = match hello.host(payload) {
-        Some(host) => sh.domains.matches_bytes(host),
+    use process::Owner;
+    let host = hello.host(payload);
+    let owner = || {
+        if !sh.tracking.load(Relaxed) {
+            return None;
+        }
+        let key = process::ConnKey { local_port: p.sport, remote: p.dst, remote_port: p.dport };
+        sh.owners.read().owner(&key)
+    };
+    let by_name = match host {
+        Some(h) if sh.domains.matches_bytes(h) => true,
+        Some(h) => {
+            // Not a target name. If the target app itself opened it, offer it as a candidate
+            // (shown to the user only; never changed unless they add it).
+            if owner() == Some(Owner::Target)
+                && let Some(n) = sh.discovery.lock().learn_candidate(h)
+            {
+                sh.verbose(|| format!("target app uses non-target host {n}"));
+            }
+            false
+        }
         None => {
             let hit = sh.cfg.ip_fallback && sh.book.read().is_target_only(&p.dst);
             if hit {
@@ -519,15 +632,31 @@ fn is_target(sh: &Shared, p: &Parsed, payload: &[u8], hello: &tls::Hello) -> boo
     if !by_name {
         return false;
     }
-    if sh.cfg.app_only {
-        let key = process::ConnKey { local_port: p.sport, remote: p.dst, remote_port: p.dport };
-        if sh.owners.read().owner_is_target(&key) != Some(true) {
-            inc(&sh.stats.skipped_not_app);
-            return false;
-        }
+    let owned = owner();
+    if sh.cfg.app_only && !matches!(owned, Some(Owner::Target | Owner::SelfTest)) {
+        inc(&sh.stats.skipped_not_app);
+        return false;
+    }
+    match owned {
+        Some(Owner::Other) => inc(&sh.stats.matched_other_app), // e.g. the target's site in a browser
+        Some(Owner::SelfTest) => inc(&sh.stats.selftest_matched),
+        _ => {}
+    }
+    if let Some(h) = host
+        && owned != Some(Owner::SelfTest)
+    {
+        learn_target(sh, h);
     }
     inc(&sh.stats.matched);
     true
+}
+
+/// Endpoint discovery: remembers a target host name the first time it's seen.
+fn learn_target(sh: &Shared, host: &[u8]) {
+    if let Some(n) = sh.discovery.lock().learn_target(host) {
+        inc(&sh.stats.discovered);
+        sh.verbose(|| format!("discovered endpoint {n}"));
+    }
 }
 
 fn desync_and_send(wd: &Divert, sh: &Shared, segs: &[(&[u8], Parsed)], payload: &[u8], hello: &tls::Hello, addr: &Addr) {
@@ -583,6 +712,11 @@ fn socket_thread(wd: WinDivert<SocketLayer>, sh: Arc<Shared>) {
                 let a = &ev.address;
                 let key = process::ConnKey { local_port: a.local_port(), remote: a.remote_address(), remote_port: a.remote_port() };
                 match a.event() {
+                    // easy-dpi's own connections are the self-test's probes: they must be handled
+                    // like the target (so app-only mode can be tested), but they aren't the app.
+                    WinDivertEvent::SocketConnect if a.process_id() == std::process::id() => {
+                        sh.owners.write().connected_as(key, process::Owner::SelfTest);
+                    }
                     WinDivertEvent::SocketConnect => {
                         let target = pids.is_target(a.process_id());
                         sh.owners.write().connected(key, target);
@@ -621,7 +755,10 @@ fn on_dns_seen(_wd: &Divert, sh: &Shared, pkt: Packet<'_>) {
 fn hosts_thread(sh: &Shared, resolvers: &[SocketAddr]) {
     let mut first = true;
     while sh.running.load(Relaxed) {
-        match hostsfile::apply(resolvers) {
+        // the fixed list plus names learned at runtime (voice/media hosts), bounded
+        let extra = sh.discovery.lock().pin_list(hostsfile::PINNED, hostsfile::MAX_EXTRA);
+        let keep_going = || sh.running.load(Relaxed);
+        match hostsfile::apply(resolvers, &extra, &keep_going) {
             Ok(entries) if !entries.is_empty() => {
                 if first {
                     sh.log(format!("DNS fix: pinned {} target names in the hosts file", entries.len()));
@@ -630,13 +767,14 @@ fn hosts_thread(sh: &Shared, resolvers: &[SocketAddr]) {
                 sh.verbose(|| format!("hosts: pinned {entries:?}"));
             }
             Ok(_) => {
-                if first {
+                if first && sh.running.load(Relaxed) {
                     sh.log("DNS fix: no target name resolved via the configured resolvers yet (will retry)");
                 }
             }
             Err(e) => sh.log(format!("DNS fix: could not write the hosts file: {e}")),
         }
         first = false;
+        inc(&sh.stats.hosts_rounds); // the doctor waits for the first round before probing
         // ~180 s, checked in short steps so Stop is immediate.
         for _ in 0..720 {
             if !sh.running.load(Relaxed) {
@@ -664,6 +802,7 @@ fn dns_fix_thread(wd: &Divert, sh: &Shared, proxy: &dnsproxy::Proxy) {
             }
         }
     }
+    stop_capturing_if_still_running(wd, sh, "dns-fix");
 }
 
 fn on_dns_query(wd: &Divert, sh: &Shared, pkt: Packet<'_>, proxy: &dnsproxy::Proxy) {
@@ -674,6 +813,7 @@ fn on_dns_query(wd: &Divert, sh: &Shared, pkt: Packet<'_>, proxy: &dnsproxy::Pro
     let payload = p.payload(data);
     match dns::parse(payload) {
         Some(m) if !m.is_response && sh.domains.matches(&m.qname) => {
+            learn_target(sh, m.qname.as_bytes());
             proxy.forward(sh, &data[..p.end], &pkt.address, payload);
             inc(&sh.stats.dns_redirected);
             sh.verbose(|| format!("dns query {} answered by the app", m.qname));

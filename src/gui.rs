@@ -5,7 +5,9 @@ use crate::controller::Controller;
 use crate::tray::{self, Cmd, Tray};
 use easy_dpi::config::{Config, SplitAt};
 use easy_dpi::doctor::Severity;
-use easy_dpi::{icon, launcher, presets};
+use easy_dpi::engine::domains;
+use easy_dpi::selftest::Block;
+use easy_dpi::{icon, launcher, presets, updater};
 use eframe::egui;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -41,17 +43,20 @@ struct Gui<'a> {
     tray: &'a Tray,
     dns_servers: String,
     extra: String,
+    /// The "change Windows DNS?" confirmation row is showing.
+    confirm_dns: bool,
 }
+
+const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 180, 90);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(210, 150, 40);
+const RED: egui::Color32 = egui::Color32::from_rgb(220, 80, 80);
 
 impl<'a> Gui<'a> {
     fn new(ctl: &'a mut Controller, tray: &'a Tray) -> Self {
+        ctl.refresh_installs();
+        ctl.refresh_dns_state();
         let c = &ctl.cfg;
-        Self {
-            dns_servers: c.dns_servers.join("\n"),
-            extra: c.extra_domains.join("\n"),
-            ctl,
-            tray,
-        }
+        Self { dns_servers: c.dns_servers.join("\n"), extra: c.extra_domains.join("\n"), ctl, tray, confirm_dns: false }
     }
 
     fn apply_text_fields(&mut self) -> Result<(), String> {
@@ -60,7 +65,11 @@ impl<'a> Gui<'a> {
         if c.dns_fix {
             c.dns_server_addrs()?;
         }
-        c.extra_domains = self.extra.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        let extra: Vec<String> = self.extra.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        if let Some(bad) = extra.iter().find(|d| !domains::valid_extra(&domains::normalize(d))) {
+            return Err(format!("\"{bad}\" isn't a domain name (use e.g. cdn.example.net, at least two parts)"));
+        }
+        c.extra_domains = extra;
         Ok(())
     }
 
@@ -150,7 +159,7 @@ impl<'a> Gui<'a> {
         ui.collapsing("DNS fix", |ui| {
             ui.checkbox(&mut c.dns_fix, "Answer target DNS lookups through these resolvers");
             ui.colored_label(
-                egui::Color32::from_rgb(210, 150, 40),
+                AMBER,
                 "While on, EVERY DNS query on this PC passes through easy-dpi. Only target names are answered by \
                  the app; all others are sent on unchanged. Needed when your ISP blocks target DNS lookups.",
             );
@@ -165,12 +174,90 @@ impl<'a> Gui<'a> {
         });
         ui.checkbox(&mut c.verbose_log, "Verbose log (one line per target connection)");
         if ui.button("Reset engine settings to defaults").clicked() {
-            let keep = (c.was_running, c.start_on_launch, c.launch_target, c.target_path.clone());
+            let keep = (c.was_running, c.start_on_launch, c.launch_target, c.target_path.clone(), c.auto_update, std::mem::take(&mut c.learned_hosts));
             *c = Config::default();
-            (c.was_running, c.start_on_launch, c.launch_target, c.target_path) = keep;
+            (c.was_running, c.start_on_launch, c.launch_target, c.target_path, c.auto_update, c.learned_hosts) = keep;
             self.dns_servers = c.dns_servers.join("\n");
             self.extra.clear();
         }
+    }
+
+    /// Windows' own DNS for the active adapter: one click to Cloudflare encrypted DNS, one to undo.
+    fn system_dns(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Windows DNS (Cloudflare encrypted DNS)", |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Sets this PC's network adapter to Cloudflare DNS (1.1.1.1 / 1.0.0.1 and 2606:4700:4700::1111 / ::1001) \
+                     with DNS over HTTPS on (automatic template), for IPv4 and IPv6. This is a Windows setting for ALL \
+                     programs; it defeats ISP DNS poisoning without touching your antivirus. Your current settings are \
+                     saved first, and Restore puts them back.",
+                )
+                .small(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Now:");
+                match &self.ctl.dns_state {
+                    Some(s) => ui.monospace(s),
+                    None => ui.weak("reading…"),
+                };
+            });
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!self.ctl.dns_busy, |ui| {
+                    if self.confirm_dns {
+                        ui.colored_label(AMBER, "Change Windows DNS for this adapter?");
+                        if ui.button("Yes, apply").clicked() {
+                            self.confirm_dns = false;
+                            self.ctl.apply_cloudflare_dns();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_dns = false;
+                        }
+                    } else {
+                        if ui.button("Use Cloudflare encrypted DNS…").clicked() {
+                            self.confirm_dns = true;
+                        }
+                        if ui
+                            .add_enabled(self.ctl.dns_backup_exists, egui::Button::new("Restore previous DNS"))
+                            .on_disabled_hover_text("Nothing saved: Apply was never used on this PC.")
+                            .clicked()
+                        {
+                            self.ctl.restore_dns();
+                        }
+                    }
+                });
+                if self.ctl.dns_busy {
+                    ui.spinner();
+                }
+            });
+            if let Some((ok, msg)) = &self.ctl.dns_result {
+                ui.colored_label(if *ok { GREEN } else { RED }, msg);
+            }
+        });
+    }
+
+    fn updates(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing(format!("Updates (version {})", updater::Version::current()), |ui| {
+            let mut on = self.ctl.cfg.auto_update;
+            if ui
+                .checkbox(&mut on, "Install new versions automatically")
+                .on_hover_text(format!(
+                    "Checks github.com/{} every 6 hours. Only a newer release whose exe is signed by the pinned \
+                     easy-dpi certificate is installed; the previous exe is kept as easy-dpi.exe.old.",
+                    updater::REPO
+                ))
+                .changed()
+            {
+                self.ctl.set_auto_update(on);
+            }
+            ui.horizontal(|ui| {
+                let busy = self.ctl.update.busy.load(Relaxed);
+                if ui.add_enabled(!busy, egui::Button::new("Check now")).clicked() {
+                    self.ctl.check_update_now();
+                }
+                let status = self.ctl.update.status.lock().clone();
+                ui.label(if status.is_empty() { "Not checked yet this session.".into() } else { status });
+            });
+        });
     }
 
     fn app_settings(&mut self, ui: &mut egui::Ui) {
@@ -192,14 +279,39 @@ impl<'a> Gui<'a> {
             ui.add_enabled_ui(c.launch_target, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Path:");
-                    let hint = launcher::default_path().map(|p| p.display().to_string()).unwrap_or_default();
-                    changed |= ui.add(egui::TextEdit::singleline(&mut c.target_path).hint_text(hint).desired_width(f32::INFINITY)).changed();
+                    let hint = launcher::resolve_with("", &self.ctl.installs)
+                        .map(|p| format!("auto: {}", p.display()))
+                        .unwrap_or_else(|| "auto-detect".into());
+                    changed |= ui
+                        .add(egui::TextEdit::singleline(&mut c.target_path).hint_text(hint).desired_width(f32::INFINITY))
+                        .on_hover_text("Leave empty to detect it. A path into an app-x.y.z folder is re-pointed at the newest version automatically.")
+                        .changed();
                 });
             });
             if changed {
                 self.ctl.save();
             }
         });
+        ui.collapsing("Target app (detected)", |ui| {
+            if self.ctl.installs.is_empty() {
+                ui.label("No Discord install found for this Windows user.");
+            }
+            for i in &self.ctl.installs {
+                let ver = i.version.map_or_else(|| "version ?".into(), |v| v.to_string());
+                let path = i.exe.as_ref().or(i.updater.as_ref()).map(|p| p.display().to_string()).unwrap_or_default();
+                ui.label(format!("Discord {} {ver}", i.channel)).on_hover_text(path);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Launch now").clicked() {
+                    self.ctl.launch_target_now();
+                }
+                if ui.button("Re-scan").clicked() {
+                    self.ctl.refresh_installs();
+                }
+            });
+        });
+        self.updates(ui);
+        self.system_dns(ui);
     }
 
     fn stats(&self, ui: &mut egui::Ui) {
@@ -231,6 +343,64 @@ impl<'a> Gui<'a> {
             ui.label("Errors / hold timeouts");
             ui.monospace(format!("{} / {}", n(&s.errors), n(&s.hold_timeouts)));
             ui.end_row();
+            ui.label("Target from other apps").on_hover_text("Discord connections opened by programs other than the Discord app (e.g. a browser tab)");
+            ui.monospace(n(&s.matched_other_app));
+            ui.label("New endpoints found");
+            ui.monospace(n(&s.discovered));
+            ui.end_row();
+        });
+    }
+
+    /// Per-endpoint results of the last diagnosis.
+    fn endpoints(&self, ui: &mut egui::Ui) {
+        if self.ctl.host_reports.is_empty() {
+            return;
+        }
+        egui::Grid::new("endpoints").num_columns(3).spacing([12.0, 2.0]).show(ui, |ui| {
+            for r in &self.ctl.host_reports {
+                let col = match r.block {
+                    Block::Open => GREEN,
+                    Block::IpBlocked => RED,
+                    _ => AMBER,
+                };
+                ui.monospace(r.host);
+                ui.colored_label(col, r.block.describe());
+                ui.weak(r.system_ip.map(|i| i.to_string()).unwrap_or_else(|| "no address".into()))
+                    .on_hover_text(format!("system path {:?}, trusted path {:?} ({:?})", r.system, r.trusted, r.trusted_ip));
+                ui.end_row();
+            }
+        });
+    }
+
+    /// Host names the Discord app used that aren't target domains (endpoint discovery).
+    fn candidates(&mut self, ui: &mut egui::Ui) {
+        let Some(engine) = &self.ctl.engine else { return };
+        let list = engine.candidates();
+        if list.is_empty() {
+            return;
+        }
+        ui.collapsing(format!("Other hosts the Discord app uses ({})", list.len()), |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Not changed by easy-dpi. Add one only if it fails to load; it then counts as a target from the next Start.",
+                )
+                .small()
+                .weak(),
+            );
+            let mut add = None;
+            for (name, count) in list.iter().take(20) {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Add").clicked() {
+                        add = Some(name.clone());
+                    }
+                    ui.monospace(name);
+                    ui.weak(format!("×{count}"));
+                });
+            }
+            if let Some(name) = add {
+                self.ctl.add_extra_domain(&name);
+                self.extra = self.ctl.cfg.extra_domains.join("\n");
+            }
         });
     }
 
@@ -258,12 +428,13 @@ impl<'a> Gui<'a> {
             }
         });
 
+        self.endpoints(ui);
         let mentions_kaspersky = self.ctl.findings.iter().any(|f| f.detail.contains("Kaspersky") || f.title.contains("Kaspersky"));
         for f in &self.ctl.findings {
             let (col, mark) = match f.severity {
-                Severity::Ok => (egui::Color32::from_rgb(60, 180, 90), "✔"),
-                Severity::Warn => (egui::Color32::from_rgb(210, 150, 40), "⚠"),
-                Severity::Problem => (egui::Color32::from_rgb(220, 80, 80), "✖"),
+                Severity::Ok => (GREEN, "✔"),
+                Severity::Warn => (AMBER, "⚠"),
+                Severity::Problem => (RED, "✖"),
             };
             ui.horizontal_top(|ui| {
                 ui.colored_label(col, mark);
@@ -283,14 +454,18 @@ impl<'a> Gui<'a> {
                 }
             });
         }
+        self.candidates(ui);
     }
 }
 
 impl eframe::App for Gui<'_> {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ctl.drain_logs();
-        self.ctl.pump_doctor();
-        if tray::quit_requested() {
+        self.ctl.pump();
+        if self.ctl.update_due() {
+            self.ctl.install_update(); // sets `quit` once the new version has been started
+        }
+        if tray::quit_requested() || self.ctl.quit {
             self.ctl.quit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -306,7 +481,7 @@ impl eframe::App for Gui<'_> {
         }
         // Counters refresh once a second while the window is open and the engine runs; otherwise
         // egui only repaints on input. Closed window = no repaints at all.
-        if self.ctl.doctor_busy {
+        if self.ctl.doctor_busy || self.ctl.dns_busy || self.ctl.update.busy.load(Relaxed) {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.ctl.running() {
             ctx.request_repaint_after(Duration::from_secs(1));

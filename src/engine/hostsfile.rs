@@ -86,25 +86,44 @@ fn query_via(name: &str, server: SocketAddr) -> Option<Vec<Ipv4Addr>> {
 }
 
 /// Everything in `text` except our block (BEGIN..END inclusive). Line endings normalised to CRLF.
+/// A BEGIN without a later END (hand edit, truncation) only loses the marker line itself:
+/// the lines after it are the user's and are kept.
 fn strip_block(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = String::new();
-    let mut skip = false;
-    for line in text.lines() {
-        let t = line.trim();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
         if t == BEGIN {
-            skip = true;
+            if let Some(end) = lines[i + 1..].iter().position(|l| l.trim() == END) {
+                i += end + 2; // skip BEGIN..=END
+            } else {
+                i += 1; // orphan marker: drop it, keep everything after
+            }
             continue;
         }
-        if t == END {
-            skip = false;
-            continue;
-        }
-        if !skip {
-            out.push_str(line);
+        if t != END {
+            out.push_str(lines[i]);
             out.push_str("\r\n");
         }
+        i += 1;
     }
     out
+}
+
+/// Reads the hosts file. Refuses (instead of guessing) when it can't be read or isn't UTF-8,
+/// so a locked or legacy-encoded file is never replaced by one that lost the user's lines.
+fn read_existing() -> io::Result<Option<String>> {
+    match std::fs::read(path()) {
+        Ok(bytes) => {
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes).to_vec();
+            String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the hosts file isn't UTF-8 text; left untouched"))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Renders the full file: the user's lines, then our block (only if `entries` is non-empty).
@@ -139,32 +158,58 @@ fn write_file(text: &str) -> io::Result<()> {
     r
 }
 
-/// Resolves every pinned name and writes the block. Returns how many names were pinned.
+/// At most this many runtime-discovered names are pinned in addition to `PINNED`.
+pub const MAX_EXTRA: usize = 48;
+
+/// The names to pin: `PINNED`, then valid, distinct `extra` names (bounded by `MAX_EXTRA`).
+pub fn names_to_pin(extra: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = PINNED.iter().map(|s| (*s).to_string()).collect();
+    for e in extra {
+        if out.len() >= PINNED.len() + MAX_EXTRA {
+            break;
+        }
+        // Discovered names come from the network; only well-formed host names reach the file.
+        if crate::engine::discovery::valid_hostname(e) && !out.contains(e) {
+            out.push(e.clone());
+        }
+    }
+    out
+}
+
+/// Resolves every name to pin and writes the block. Returns the entries written.
 /// Names that don't resolve are left out (so a stale poisoned entry is never written).
-pub fn apply(resolvers: &[SocketAddr]) -> io::Result<Vec<(String, Ipv4Addr)>> {
+/// `keep_going` is checked between lookups so Stop never waits for a slow resolver round.
+pub fn apply(resolvers: &[SocketAddr], extra: &[String], keep_going: &dyn Fn() -> bool) -> io::Result<Vec<(String, Ipv4Addr)>> {
     let mut entries = Vec::new();
-    for &name in PINNED {
-        if let Some(&ip) = resolve(name, resolvers).first() {
-            entries.push((name.to_string(), ip));
+    for name in names_to_pin(extra) {
+        if !keep_going() {
+            return Ok(Vec::new()); // stopping: don't write a partial block
+        }
+        if let Some(&ip) = resolve(&name, resolvers).first() {
+            entries.push((name, ip));
         }
     }
     // Only rewrite the file when we actually resolved something; never wipe a working block
     // with an empty one just because the resolvers were briefly unreachable.
     if !entries.is_empty() {
-        let existing = std::fs::read_to_string(path()).unwrap_or_default();
-        write_file(&render(&existing, &entries))?;
+        let existing = read_existing()?.unwrap_or_default();
+        let text = render(&existing, &entries);
+        if text != existing {
+            write_file(&text)?;
+        }
     }
     Ok(entries)
 }
 
 /// Removes our block, leaving every other line untouched. Safe to call when none exists.
-pub fn remove() -> io::Result<()> {
-    let p = path();
-    let Ok(existing) = std::fs::read_to_string(&p) else { return Ok(()) };
-    if existing.contains(BEGIN) {
-        write_file(&render(&existing, &[]))?;
+/// Returns whether the file changed.
+pub fn remove() -> io::Result<bool> {
+    let Some(existing) = read_existing()? else { return Ok(false) };
+    if !existing.lines().any(|l| l.trim() == BEGIN) {
+        return Ok(false);
     }
-    Ok(())
+    write_file(&render(&existing, &[]))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -212,6 +257,33 @@ mod tests {
         let without = render(&with, &[]);
         assert!(!without.contains(BEGIN) && !without.contains("discord.com"));
         assert!(without.contains("127.0.0.1\tlocalhost"));
+    }
+
+    #[test]
+    fn discovered_names_are_validated_deduplicated_and_bounded() {
+        let extra: Vec<String> = vec![
+            "frankfurt1.discord.media".into(),
+            "discord.com".into(),                     // already pinned
+            "bad name\r\n1.2.3.4 evil.com".into(),    // would inject a hosts line
+            "frankfurt1.discord.media".into(),        // duplicate
+        ];
+        let names = names_to_pin(&extra);
+        assert_eq!(names.len(), PINNED.len() + 1);
+        assert_eq!(names.last().unwrap(), "frankfurt1.discord.media");
+        let many: Vec<String> = (0..200).map(|i| format!("v{i}.discord.media")).collect();
+        assert_eq!(names_to_pin(&many).len(), PINNED.len() + MAX_EXTRA);
+    }
+
+    #[test]
+    fn an_orphan_begin_marker_never_eats_the_users_lines() {
+        let broken = format!("127.0.0.1\tlocalhost\r\n{BEGIN}\r\n1.2.3.4\tdiscord.com\r\n10.0.0.5\tmy.nas\r\n");
+        let out = render(&broken, &[]);
+        assert!(!out.contains(BEGIN));
+        assert!(out.contains("10.0.0.5\tmy.nas") && out.contains("127.0.0.1\tlocalhost"));
+        // a complete block after an orphan marker is still removed
+        let two = format!("{BEGIN}\r\na\tb\r\n{BEGIN}\r\n1.1.1.1\tdiscord.com\r\n{END}\r\nkeep\tme\r\n");
+        let out = render(&two, &[]);
+        assert!(!out.contains("discord.com") && out.contains("keep\tme"));
     }
 
     #[test]

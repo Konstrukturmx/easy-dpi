@@ -52,13 +52,15 @@ impl Proxy {
         let orig_id = u16::from_be_bytes([payload[0], payload[1]]);
         let mut question = payload.to_vec();
         question[..2].copy_from_slice(&id.to_be_bytes());
-        if self.socket.send_to(&question, self.servers[0]).is_err() {
-            inc(&sh.stats.errors);
-        }
+        // Register before sending: a fast (or local) resolver can answer before `send_to` returns.
+        let wire = question.clone();
         self.pending.lock().insert(
             id,
             Pending { orig_id, packet: packet.to_vec(), addr: addr.clone(), question, server: 0, sent: Instant::now() },
         );
+        if self.socket.send_to(&wire, self.servers[0]).is_err() {
+            inc(&sh.stats.errors);
+        }
     }
 
     /// Receives resolver answers and injects them; retries the next resolver on timeout.

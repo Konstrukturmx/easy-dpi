@@ -8,3 +8,6 @@ pub mod doctor;
 pub mod presets;
 pub mod selftest;
 pub mod startup;
+pub mod updater;
+pub mod sysdns;
+pub mod netenv;

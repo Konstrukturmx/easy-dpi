@@ -6,8 +6,11 @@
 //! it is reported with the manual steps the user performs in Kaspersky's own window.
 
 use crate::config::Config;
+use crate::engine::domains::DomainSet;
 use crate::presets;
-use crate::selftest::Verdict;
+use crate::selftest::{Block, HostReport, Verdict, preset_order};
+#[cfg(test)]
+use crate::selftest::Reach;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,14 +96,98 @@ impl Remedy {
 /// The ordered remedies the auto-fixer walks: DNS fix first (cheapest and most common on
 /// Turkish ISPs), then each preset, starting from the tested one.
 pub fn remedy_plan(cfg: &Config) -> Vec<Remedy> {
+    remedy_plan_for(cfg, None)
+}
+
+/// Like [`remedy_plan`], with the presets ordered for how the endpoints are actually blocked
+/// (from the per-endpoint probe): e.g. checksum fakes first against drop-style DPI.
+pub fn remedy_plan_for(cfg: &Config, block: Option<Block>) -> Vec<Remedy> {
     let mut plan = Vec::new();
     if !cfg.dns_fix {
         plan.push(Remedy::EnableDnsFix);
     }
-    for p in presets::PRESETS {
-        plan.push(Remedy::Preset(p.id));
+    for id in preset_order(block) {
+        if presets::by_id(id).is_some() {
+            plan.push(Remedy::Preset(id));
+        }
     }
     plan
+}
+
+/// Findings from the per-endpoint probe: endpoints no preset can fix, and a summary.
+pub fn host_findings(reports: &[HostReport]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let ip_blocked: Vec<&str> = reports.iter().filter(|r| r.block == Block::IpBlocked).map(|r| r.host).collect();
+    if !ip_blocked.is_empty() {
+        out.push(Finding::new(
+            Severity::Problem,
+            "Blocked by IP address",
+            format!(
+                "{} can't be reached even at the real address (TCP never connects). That's an IP block, which no \
+                 DPI trick can get around; only a VPN or proxy helps for these.",
+                ip_blocked.join(", ")
+            ),
+        ));
+    }
+    let failing: Vec<String> =
+        reports.iter().filter(|r| r.block != Block::Open).map(|r| format!("{}: {}", r.host, r.block.describe())).collect();
+    if !failing.is_empty() && failing.len() < reports.len() {
+        out.push(Finding::new(
+            Severity::Warn,
+            format!("{} of {} endpoints are blocked", failing.len(), reports.len()),
+            failing.join("\n"),
+        ));
+    }
+    out
+}
+
+/// Checks that only the target's traffic is touched, from the engine counters and settings.
+pub fn isolation_findings(cfg: &Config, matched_by_ip: u64, matched_other_app: u64) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let builtin = DomainSet::new(&[]);
+    let foreign: Vec<&str> =
+        cfg.extra_domains.iter().map(|d| d.trim().trim_start_matches("*.")).filter(|d| !d.is_empty() && !builtin.matches(d)).collect();
+    if !foreign.is_empty() {
+        out.push(Finding::new(
+            Severity::Warn,
+            "Non-Discord domains are targeted",
+            format!(
+                "Your extra target domains include sites outside Discord: {}. Their handshakes are changed too. \
+                 Remove them under \"Extra target domains\" if that isn't intended.",
+                foreign.join(", ")
+            ),
+        ));
+    }
+    if cfg.ip_fallback && matched_by_ip > 0 {
+        out.push(Finding::new(
+            Severity::Warn,
+            "Matched by IP without a host name",
+            format!(
+                "{matched_by_ip} connection(s) were changed because their IP belonged to the target, without a readable \
+                 host name. A shared IP (Cloudflare) can rarely carry another site. Turn off \"Match by IP\" for strict \
+                 name-only isolation."
+            ),
+        ));
+    }
+    if !cfg.app_only && matched_other_app > 0 {
+        out.push(Finding::new(
+            Severity::Ok,
+            "Other apps reached Discord too",
+            format!(
+                "{matched_other_app} Discord connection(s) came from other programs (usually a browser tab on discord.com) \
+                 and were handled as well. To limit easy-dpi to the Discord app, turn on \"Only connections opened by \
+                 the target app\"."
+            ),
+        ));
+    }
+    if cfg.flush_dns_on_start {
+        out.push(Finding::new(
+            Severity::Ok,
+            "DNS flush affects the whole system",
+            "\"Flush the Windows DNS cache on Start\" clears every cached name, not just Discord's (harmless, but not target-only).",
+        ));
+    }
+    out
 }
 
 /// Turns a self-test verdict (plus system facts) into findings for the window.
@@ -301,6 +388,47 @@ mod tests {
     fn conflict_is_reported_first() {
         let f = advise(&Verdict::Working, false, true);
         assert_eq!(f[0].title, "Another WinDivert program is installed");
+    }
+
+    #[test]
+    fn plan_order_follows_the_block_type() {
+        let on = Config { dns_fix: true, ..Config::default() };
+        assert_eq!(remedy_plan_for(&on, Some(Block::Blackhole))[0], Remedy::Preset("bad-checksum"));
+        assert_eq!(remedy_plan_for(&on, Some(Block::TlsReset))[0], Remedy::Preset("recommended"));
+        let off = Config { dns_fix: false, ..Config::default() };
+        assert_eq!(remedy_plan_for(&off, Some(Block::Blackhole))[0], Remedy::EnableDnsFix);
+        assert_eq!(remedy_plan_for(&off, None).len(), 1 + presets::PRESETS.len());
+    }
+
+    fn hr(host: &'static str, block: Block) -> HostReport {
+        HostReport { host, system_ip: None, trusted_ip: None, system: Reach::Reset, trusted: Reach::Reset, block }
+    }
+
+    #[test]
+    fn ip_blocks_and_partial_blocks_are_reported() {
+        let f = host_findings(&[hr("discord.com", Block::Open), hr("gateway.discord.gg", Block::IpBlocked)]);
+        assert!(f.iter().any(|x| x.severity == Severity::Problem && x.detail.contains("gateway.discord.gg")));
+        assert!(f.iter().any(|x| x.title == "1 of 2 endpoints are blocked"));
+        assert!(host_findings(&[hr("a", Block::Open)]).is_empty());
+        // all blocked: the verdict already says so; only the IP-block note (none here) is added
+        assert!(host_findings(&[hr("a", Block::TlsReset), hr("b", Block::TlsReset)]).is_empty());
+    }
+
+    #[test]
+    fn isolation_audit_flags_foreign_domains_and_ip_matches() {
+        let c = Config { extra_domains: vec!["*.discord.media".into(), "example.org".into()], ..Config::default() };
+        let f = isolation_findings(&c, 0, 0);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].detail.contains("example.org") && !f[0].detail.contains("discord.media"));
+
+        let c = Config { ip_fallback: true, ..Config::default() };
+        assert!(isolation_findings(&c, 3, 0).iter().any(|x| x.title.contains("Matched by IP")));
+        assert!(isolation_findings(&c, 0, 0).is_empty(), "no IP matches, nothing to say");
+
+        assert!(isolation_findings(&Config::default(), 0, 2).iter().any(|x| x.title.contains("Other apps")));
+        let strict = Config { app_only: true, ..Config::default() };
+        assert!(isolation_findings(&strict, 0, 2).is_empty());
+        assert!(isolation_findings(&Config::default(), 0, 0).is_empty(), "defaults are clean");
     }
 
     #[test]

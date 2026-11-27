@@ -37,6 +37,9 @@ pub fn parse(d: &[u8]) -> Option<Parsed> {
                 return None;
             }
             let ihl = ((d[0] & 0x0f) as usize) * 4;
+            if ihl < 20 {
+                return None; // malformed: header shorter than the minimum
+            }
             let total = (be16(d, 2) as usize).min(d.len());
             let src = IpAddr::V4(Ipv4Addr::new(d[12], d[13], d[14], d[15]));
             let dst = IpAddr::V4(Ipv4Addr::new(d[16], d[17], d[18], d[19]));
@@ -59,7 +62,11 @@ pub fn parse(d: &[u8]) -> Option<Parsed> {
             if end < l4 + 20 {
                 return None;
             }
-            l4 + ((d[l4 + 12] >> 4) as usize) * 4
+            let doff = ((d[l4 + 12] >> 4) as usize) * 4;
+            if doff < 20 {
+                return None; // malformed: TCP header shorter than the minimum
+            }
+            l4 + doff
         }
         UDP => l4 + 8,
         _ => return None,

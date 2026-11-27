@@ -30,7 +30,8 @@ impl DomainSet {
         let mut suffixes: Vec<String> = TARGET_SUFFIXES.iter().map(|s| s.to_string()).collect();
         for e in extra {
             let e = normalize(e);
-            if !e.is_empty() && !suffixes.contains(&e) {
+            // A bare TLD ("com") or a URL would match far more than intended (or nothing).
+            if valid_extra(&e) && !suffixes.contains(&e) {
                 suffixes.push(e);
             }
         }
@@ -59,8 +60,13 @@ impl DomainSet {
     }
 }
 
-fn normalize(s: &str) -> String {
+pub fn normalize(s: &str) -> String {
     s.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// An extra target domain must be a host name with at least two labels (`example.org`).
+pub fn valid_extra(normalized: &str) -> bool {
+    super::discovery::valid_hostname(normalized)
 }
 
 #[cfg(test)]
@@ -85,5 +91,13 @@ mod tests {
     fn extra_domains_are_added() {
         let d = DomainSet::new(&["*.Example.org".into()]);
         assert!(d.matches("a.example.org"));
+    }
+
+    #[test]
+    fn bare_tlds_and_urls_are_never_added() {
+        let d = DomainSet::new(&["com".into(), "https://x.org/".into(), "a b.net".into()]);
+        assert!(!d.matches("google.com"), "a bare TLD would target every .com site");
+        assert!(!d.matches("x.org"));
+        assert!(valid_extra("cdn.example.net") && !valid_extra("net") && !valid_extra("x.org/path"));
     }
 }

@@ -19,11 +19,16 @@ fn be16(b: &[u8], i: usize) -> Option<u16> {
 fn read_name(b: &[u8], mut pos: usize) -> Option<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut after = None;
-    for _ in 0..64 {
+    let mut terminated = false;
+    for _ in 0..128 {
         let len = *b.get(pos)? as usize;
         if len == 0 {
             pos += 1;
+            terminated = true;
             break;
+        }
+        if len & 0xC0 == 0x40 || len & 0xC0 == 0x80 {
+            return None; // reserved label types
         }
         if len & 0xC0 == 0xC0 {
             let ptr = (be16(b, pos)? & 0x3FFF) as usize;
@@ -34,6 +39,11 @@ fn read_name(b: &[u8], mut pos: usize) -> Option<(String, usize)> {
         let label = b.get(pos + 1..pos + 1 + len)?;
         labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
         pos += 1 + len;
+    }
+    // A pointer loop or an over-long name never reaches the terminator: reject it rather than
+    // return a partial name and a wrong position (which would misalign every answer after it).
+    if !terminated {
+        return None;
     }
     Some((labels.join("."), after.unwrap_or(pos)))
 }
@@ -88,7 +98,11 @@ impl IpBook {
                 self.target.insert(*ip, now);
             } else {
                 if self.shared.len() >= MAX_SHARED {
+                    // Forgetting which IPs are shared would make shared IPs look target-only,
+                    // so forget the target IPs too: the IP fallback then matches nothing until
+                    // it has relearned both sides (never a non-target site by mistake).
                     self.shared.clear();
+                    self.target.clear();
                 }
                 self.shared.insert(*ip);
             }
@@ -137,6 +151,33 @@ pub(crate) mod tests {
         assert_eq!(m.id, 0x1234);
         assert_eq!(m.qname, "discord.com");
         assert_eq!(m.answers.len(), 2);
+    }
+
+    #[test]
+    fn pointer_loops_and_truncated_names_are_rejected() {
+        // header (1 question) + a name that is a pointer to itself
+        let mut looped = vec![0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        looped.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1]);
+        assert!(parse(&looped).is_none());
+        // a label running past the end of the message
+        let mut cut = vec![0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        cut.extend_from_slice(&[7, b'd', b'i', b's']);
+        assert!(parse(&cut).is_none());
+        // reserved label type 0x40
+        let mut reserved = vec![0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        reserved.extend_from_slice(&[0x41, b'a', 0, 0, 1, 0, 1]);
+        assert!(parse(&reserved).is_none());
+    }
+
+    #[test]
+    fn a_full_shared_table_never_makes_shared_ips_look_target_only() {
+        let a: IpAddr = "162.159.128.233".parse().unwrap();
+        let mut book = IpBook::default();
+        book.learn(true, &[a]);
+        book.learn(false, &[a]);
+        let filler: Vec<IpAddr> = (0..MAX_SHARED as u32).map(|i| IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + i))).collect();
+        book.learn(false, &filler);
+        assert!(!book.is_target_only(&a));
     }
 
     #[test]

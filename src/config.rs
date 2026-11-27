@@ -62,8 +62,13 @@ pub struct Config {
     pub was_running: bool,
     /// Start the target app once the engine is running.
     pub launch_target: bool,
-    /// Empty = the default install path from `launcher::default_path`.
+    /// Empty = the first installed channel found by `launcher::detect` (its Update.exe).
     pub target_path: String,
+
+    /// Check GitHub for a newer signed release and install it automatically.
+    pub auto_update: bool,
+    /// Target host names learned at runtime (endpoint discovery), pinned by the DNS fix.
+    pub learned_hosts: Vec<String>,
 }
 
 impl Default for Config {
@@ -93,6 +98,8 @@ impl Default for Config {
             was_running: false,
             launch_target: false,
             target_path: String::new(),
+            auto_update: true,
+            learned_hosts: Vec::new(),
         }
     }
 }
@@ -122,19 +129,47 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::load_checked().0
     }
 
+    /// Loads the settings. A file that can't be parsed is kept as `config.toml.bad` (so the
+    /// next save doesn't silently destroy it) and the second value says what happened.
+    pub fn load_checked() -> (Self, Option<String>) {
+        let Some(path) = Self::path() else { return (Self::default(), None) };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => return (Self::default(), Some(format!("could not read {}: {e}; using defaults", path.display()))),
+        };
+        match Self::parse(&text) {
+            Ok(c) => (c, None),
+            Err(e) => {
+                let bad = path.with_extension("toml.bad");
+                let kept = std::fs::rename(&path, &bad).is_ok();
+                let note = if kept { format!(" (kept as {})", bad.display()) } else { String::new() };
+                (Self::default(), Some(format!("settings file was invalid ({e}); using defaults{note}")))
+            }
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| e.message().to_string())
+    }
+
+    /// Writes to a temp file and renames it over the old one, so a crash mid-write can't
+    /// leave an empty or half-written settings file.
     pub fn save(&self) -> Result<(), String> {
         let path = Self::path().ok_or("no config directory")?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| e.to_string())
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
     }
 }
 
@@ -179,6 +214,16 @@ mod tests {
         assert!(!back.split);
         assert!(!back.app_only);
         assert_eq!(back.dns_servers, Config::default().dns_servers);
+    }
+
+    #[test]
+    fn invalid_files_are_reported_not_silently_reset() {
+        assert!(Config::parse("fake_repeats = 256").is_err(), "u8 overflow");
+        assert!(Config::parse("split = \"yes\"").is_err());
+        assert!(Config::parse("").is_ok(), "empty = defaults");
+        let c = Config::parse("auto_update = false\nlearned_hosts = [\"a.discord.media\"]").unwrap();
+        assert!(!c.auto_update && c.learned_hosts.len() == 1);
+        assert!(Config::default().auto_update, "updates are on by default");
     }
 
     #[test]

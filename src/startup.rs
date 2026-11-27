@@ -103,13 +103,28 @@ pub fn is_enabled() -> bool {
     schtasks(&["/Query", "/TN", TASK_NAME]).is_ok()
 }
 
+/// Where the task XML is staged for schtasks. Not the user's `%TEMP%`: a non-admin process owns
+/// that folder and could swap the file between our write and the elevated `schtasks` read,
+/// registering its own command to run elevated at every logon. `%SystemRoot%\Temp` only lets
+/// users create files, not touch ours; the name is unpredictable and must not exist yet.
+fn staging_file() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    std::path::PathBuf::from(root).join("Temp").join(format!("easy-dpi-task-{}-{nonce:x}.xml", std::process::id()))
+}
+
 /// Creates (or replaces) the logon task for the running exe.
 pub fn enable() -> Result<(), String> {
+    use std::io::Write;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let user = current_user().ok_or("cannot determine the current user")?;
-    let file = std::env::temp_dir().join("easy-dpi-task.xml");
-    std::fs::write(&file, utf16_with_bom(&task_xml(&exe, &user))).map_err(|e| e.to_string())?;
-    let r = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &file.display().to_string(), "/F"]);
+    let file = staging_file();
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| e.to_string())?;
+    let written = f.write_all(&utf16_with_bom(&task_xml(&exe, &user))).and_then(|()| f.sync_all());
+    drop(f);
+    let r = written
+        .map_err(|e| e.to_string())
+        .and_then(|()| schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &file.display().to_string(), "/F"]));
     let _ = std::fs::remove_file(&file);
     r.map(|_| ()).map_err(|e| format!("could not create the startup task: {e}"))
 }

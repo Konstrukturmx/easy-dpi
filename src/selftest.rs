@@ -22,9 +22,11 @@ pub const CONTROL_HOST: &str = "example.com";
 pub enum Reach {
     /// A real TLS server answered with a Handshake record (ServerHello).
     Ok,
-    /// The connection was reset/closed, or the peer answered with something other than a
-    /// ServerHello (a TLS alert, an HTTP block page): classic DPI/AV block or a DNS block IP.
+    /// The connection was reset/closed before any answer: classic DPI (injected RST) or AV block.
     Reset,
+    /// The peer answered, but with something other than a ServerHello (a TLS alert, an HTTP
+    /// block page): a block server behind a poisoned DNS answer, or DPI injecting an alert.
+    Alert,
     /// TCP connected but nothing came back in time.
     Timeout,
     /// TCP connect itself failed (no route, refused).
@@ -66,7 +68,7 @@ pub fn classify_read(result: std::io::Result<usize>, buf: &[u8]) -> Reach {
     match result {
         Ok(0) => Reach::Reset, // peer closed during the handshake
         Ok(_) if buf.first() == Some(&0x16) => Reach::Ok, // a real ServerHello
-        Ok(_) => Reach::Reset, // answered, but not with a handshake (alert / block page)
+        Ok(_) => Reach::Alert, // answered, but not with a handshake (alert / block page)
         Err(e) => match e.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Reach::Timeout,
             _ => Reach::Reset, // ConnectionReset/ConnectionAborted and friends
@@ -184,6 +186,132 @@ pub fn run(resolvers: &[SocketAddr]) -> Probe {
     Probe { target, trusted_reach, control, target_ip, trusted_ips, system_ip }
 }
 
+// ---------------------------------------------------------------- per-endpoint block classification
+
+/// Target endpoints probed one by one: web/API, the realtime gateway, the CDN, media and the updater.
+/// A DPI box often treats them differently (e.g. blocks the gateway but not the CDN).
+pub const PROBE_HOSTS: &[&str] =
+    &["discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net", "updates.discord.com"];
+
+/// How one endpoint is blocked, from comparing the system path against the trusted path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Block {
+    /// The real client path reaches the server.
+    Open,
+    /// The system resolver returns a foreign address (or nothing) while trusted resolvers
+    /// return the real one: DNS poisoning.
+    DnsPoisoned,
+    /// Nobody can resolve the name (resolvers unreachable, or the name is gone).
+    NoDns,
+    /// The handshake to the real address is reset: DPI injecting RST (desync usually helps).
+    TlsReset,
+    /// The real address answers with a TLS alert/block page: DPI injecting a fake reply.
+    TlsAlert,
+    /// The handshake to the real address goes unanswered: DPI silently drops it (blackhole).
+    Blackhole,
+    /// Not even TCP connects to the real address: the IP itself is blocked; no DPI trick helps.
+    IpBlocked,
+}
+
+impl Block {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Block::Open => "reachable",
+            Block::DnsPoisoned => "DNS poisoned (fake address)",
+            Block::NoDns => "can't be resolved",
+            Block::TlsReset => "handshake reset by DPI",
+            Block::TlsAlert => "fake TLS alert injected",
+            Block::Blackhole => "handshake silently dropped",
+            Block::IpBlocked => "IP address blocked",
+        }
+    }
+}
+
+/// The result for one endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostReport {
+    pub host: &'static str,
+    pub system_ip: Option<Ipv4Addr>,
+    pub trusted_ip: Option<Ipv4Addr>,
+    pub system: Reach,
+    pub trusted: Reach,
+    pub block: Block,
+}
+
+/// Classifies one endpoint. `system` is the handshake to the system-resolved IP, `trusted` the
+/// handshake to the first trusted IP (`Reach::NoAddress` when there is none).
+pub fn classify_host(system_ip: Option<Ipv4Addr>, trusted_ips: &[Ipv4Addr], system: &Reach, trusted: &Reach) -> Block {
+    if system.reached_server() {
+        return Block::Open;
+    }
+    let poisoned = match system_ip {
+        Some(ip) => !trusted_ips.is_empty() && !trusted_ips.iter().any(|&t| same_network(t, ip)),
+        None => !trusted_ips.is_empty(),
+    };
+    if poisoned {
+        return Block::DnsPoisoned;
+    }
+    if system_ip.is_none() {
+        return Block::NoDns;
+    }
+    // The address is genuine (or there's nothing to compare it with): judge the handshake.
+    // Prefer the trusted path's result when it was measured, it's the cleaner signal.
+    let r = if matches!(trusted, Reach::NoAddress) { system } else { trusted };
+    match r {
+        Reach::Ok => Block::DnsPoisoned, // the real server works; only the client's address is wrong
+        Reach::Alert => Block::TlsAlert,
+        Reach::Timeout => Block::Blackhole,
+        Reach::NoConnect => Block::IpBlocked,
+        Reach::Reset | Reach::NoAddress => Block::TlsReset,
+    }
+}
+
+/// Probes every endpoint in `PROBE_HOSTS` in parallel (bounded by the probe timeouts).
+pub fn probe_hosts(resolvers: &[SocketAddr]) -> Vec<HostReport> {
+    std::thread::scope(|s| {
+        let handles: Vec<_> = PROBE_HOSTS
+            .iter()
+            .map(|&host| {
+                s.spawn(move || {
+                    let trusted_ips = resolve_all(host, resolvers);
+                    let system_ip = resolve_system(host);
+                    let system = system_ip.map_or(Reach::NoAddress, |ip| probe_tls(ip, host));
+                    let trusted = match (system.reached_server(), trusted_ips.first()) {
+                        (true, _) | (_, None) => Reach::NoAddress,
+                        (false, Some(&ip)) if Some(ip) == system_ip => system.clone(),
+                        (false, Some(&ip)) => probe_tls(ip, host),
+                    };
+                    let block = classify_host(system_ip, &trusted_ips, &system, &trusted);
+                    HostReport { host, system_ip, trusted_ip: trusted_ips.first().copied(), system, trusted, block }
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
+}
+
+/// The most common non-`Open` block among the reports (ties: the more serious kind first).
+pub fn dominant_block(reports: &[HostReport]) -> Option<Block> {
+    const ORDER: [Block; 6] =
+        [Block::IpBlocked, Block::DnsPoisoned, Block::Blackhole, Block::TlsReset, Block::TlsAlert, Block::NoDns];
+    ORDER.iter().copied().max_by_key(|b| {
+        let n = reports.iter().filter(|r| r.block == *b).count();
+        // more hits wins; on a tie the earlier entry in ORDER wins
+        (n, std::cmp::Reverse(ORDER.iter().position(|x| x == b)))
+    }).filter(|b| reports.iter().any(|r| r.block == *b))
+}
+
+/// Preset ids in the order most likely to beat `block`. Reset-style DPI usually falls to the
+/// low-TTL fake + split; drop-style (blackhole) DPI more often needs checksum/SEQ fakes that it
+/// accepts but the server ignores; alert-injecting DPI needs the host name split.
+pub fn preset_order(block: Option<Block>) -> &'static [&'static str] {
+    match block {
+        Some(Block::Blackhole) => &["bad-checksum", "seq-checksum", "aggressive", "recommended", "split-host", "split-only"],
+        Some(Block::TlsAlert) => &["split-host", "recommended", "aggressive", "seq-checksum", "bad-checksum", "split-only"],
+        _ => &["recommended", "split-host", "bad-checksum", "seq-checksum", "aggressive", "split-only"],
+    }
+}
+
 /// The overall reading of a probe, given whether our engine actually desynced any target
 /// handshakes (matched and sent packets). `our_desync_worked` separates "our trick failed"
 /// from "something downstream still reset the connection" (e.g. local AV inspection).
@@ -242,9 +370,10 @@ mod tests {
         // a real ServerHello (TLS Handshake record)
         assert_eq!(classify_read(Ok(5), &[0x16, 0x03, 0x03, 0, 0]), Reach::Ok);
         // a TLS fatal alert (what a DNS block IP sends) must NOT count as reached
-        assert_eq!(classify_read(Ok(7), &[0x15, 0x03, 0x03, 0, 2, 2, 40]), Reach::Reset);
+        assert_eq!(classify_read(Ok(7), &[0x15, 0x03, 0x03, 0, 2, 2, 40]), Reach::Alert);
+        assert!(!Reach::Alert.reached_server());
         // an HTTP block page
-        assert_eq!(classify_read(Ok(4), b"HTTP"), Reach::Reset);
+        assert_eq!(classify_read(Ok(4), b"HTTP"), Reach::Alert);
         assert_eq!(classify_read(Ok(0), &[]), Reach::Reset);
         assert_eq!(classify_read(Err(std::io::ErrorKind::ConnectionReset.into()), &[]), Reach::Reset);
         assert_eq!(classify_read(Err(std::io::ErrorKind::TimedOut.into()), &[]), Reach::Timeout);
@@ -280,6 +409,56 @@ mod tests {
         assert_eq!(verdict(&probe(Reach::NoAddress, Reach::Ok), false), Verdict::DnsBlocked);
         assert_eq!(verdict(&probe(Reach::Reset, Reach::Ok), true), Verdict::TlsBlocked { our_desync_worked: true });
         assert_eq!(verdict(&probe(Reach::Timeout, Reach::Ok), false), Verdict::TlsBlocked { our_desync_worked: false });
+    }
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn hosts_are_classified_by_how_they_fail() {
+        let real = [ip("162.159.128.233")];
+        let poison = Some(ip("195.175.254.2"));
+        let genuine = Some(ip("162.159.135.232")); // same /16: anycast rotation, not poisoning
+        assert_eq!(classify_host(genuine, &real, &Reach::Ok, &Reach::NoAddress), Block::Open);
+        assert_eq!(classify_host(poison, &real, &Reach::Alert, &Reach::Ok), Block::DnsPoisoned);
+        assert_eq!(classify_host(None, &real, &Reach::NoAddress, &Reach::Ok), Block::DnsPoisoned, "NXDOMAIN-style block");
+        assert_eq!(classify_host(None, &[], &Reach::NoAddress, &Reach::NoAddress), Block::NoDns);
+        assert_eq!(classify_host(genuine, &real, &Reach::Reset, &Reach::Reset), Block::TlsReset);
+        assert_eq!(classify_host(genuine, &real, &Reach::Alert, &Reach::Alert), Block::TlsAlert);
+        assert_eq!(classify_host(genuine, &real, &Reach::Timeout, &Reach::Timeout), Block::Blackhole);
+        assert_eq!(classify_host(genuine, &real, &Reach::NoConnect, &Reach::NoConnect), Block::IpBlocked);
+        // nothing trusted to compare with: judge by the system path alone
+        assert_eq!(classify_host(genuine, &[], &Reach::Timeout, &Reach::NoAddress), Block::Blackhole);
+        // the client path fails but the real server works: the address is the problem
+        assert_eq!(classify_host(genuine, &real, &Reach::Reset, &Reach::Ok), Block::DnsPoisoned);
+    }
+
+    fn report(block: Block) -> HostReport {
+        HostReport { host: "x", system_ip: None, trusted_ip: None, system: Reach::Reset, trusted: Reach::Reset, block }
+    }
+
+    #[test]
+    fn dominant_block_is_the_most_common_failure() {
+        assert_eq!(dominant_block(&[]), None);
+        assert_eq!(dominant_block(&[report(Block::Open), report(Block::Open)]), None);
+        let r = [report(Block::TlsReset), report(Block::Blackhole), report(Block::Blackhole), report(Block::Open)];
+        assert_eq!(dominant_block(&r), Some(Block::Blackhole));
+        // tie: the more serious kind wins (an IP block can't be fixed by presets)
+        assert_eq!(dominant_block(&[report(Block::TlsReset), report(Block::IpBlocked)]), Some(Block::IpBlocked));
+    }
+
+    #[test]
+    fn preset_order_covers_every_preset_once() {
+        for b in [None, Some(Block::Blackhole), Some(Block::TlsAlert), Some(Block::TlsReset), Some(Block::DnsPoisoned)] {
+            let order = preset_order(b);
+            assert_eq!(order.len(), crate::presets::PRESETS.len(), "{b:?}");
+            for p in crate::presets::PRESETS {
+                assert_eq!(order.iter().filter(|id| **id == p.id).count(), 1, "{b:?} {}", p.id);
+            }
+        }
+        assert_eq!(preset_order(Some(Block::Blackhole))[0], "bad-checksum");
+        assert_eq!(preset_order(Some(Block::TlsReset))[0], "recommended");
     }
 
     #[test]

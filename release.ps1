@@ -1,12 +1,20 @@
 <#
 .SYNOPSIS
-  Builds, signs and zips easy-dpi.
+  Builds, tests, signs and packages easy-dpi.
 
 .EXAMPLE
-  .\release.ps1                      # self-signed test certificate (created once in CurrentUser\My)
+  .\release.ps1                      # sign with the pinned test certificate in CurrentUser\My
   .\release.ps1 -PfxPath my.pfx      # your own code-signing certificate (asks for the password)
-  .\release.ps1 -SkipSign            # build + zip only
+  .\release.ps1 -SkipSign            # build + package only (the updater rejects unsigned builds)
 
+  Outputs in dist\:
+    easy-dpi.exe                       the signed exe (upload as a release asset: the auto-updater downloads this)
+    easy-dpi-<ver>-win-x64.zip         exe + README + licences
+    easy-dpi-<ver>-source.zip          the committed source (git archive)
+    SHA256SUMS.txt                     hashes of the three files above
+
+  The auto-updater only installs builds signed by a thumbprint in src\updater.rs PINNED_SIGNERS,
+  so the script refuses to finish when the signer isn't pinned.
   A self-signed certificate does NOT remove SmartScreen or antivirus warnings;
   only a certificate from a trusted CA (ideally EV) does.
 #>
@@ -15,7 +23,7 @@ param(
     [string]$PfxPath,
     [switch]$SkipSign,
     [string]$TimestampUrl = 'http://timestamp.digicert.com',
-    [string]$CertSubject = 'CN=easy-dpi test signing'
+    [string]$CertSubject = 'CN=discord-dpi test signing'
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -25,9 +33,15 @@ Write-Host "== easy-dpi $version"
 
 cargo test --lib
 if ($LASTEXITCODE) { throw 'unit tests failed' }
+cargo clippy --all-targets -- -D warnings
+if ($LASTEXITCODE) { throw 'clippy found warnings' }
 cargo build --release
 if ($LASTEXITCODE) { throw 'release build failed' }
 $exe = Join-Path $PSScriptRoot 'target\release\easy-dpi.exe'
+
+# Thumbprints the updater accepts, read from the source so the two can't drift apart.
+$pinned = [regex]::Matches((Get-Content src\updater.rs -Raw), '(?s)PINNED_SIGNERS[^=]*=\s*&\[(.*?)\]') |
+    ForEach-Object { [regex]::Matches($_.Groups[1].Value, '"([0-9A-Fa-f]{40})"') } | ForEach-Object { $_.Groups[1].Value.ToUpper() }
 
 if (-not $SkipSign) {
     $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
@@ -36,36 +50,52 @@ if (-not $SkipSign) {
 
     if ($PfxPath) {
         $pw = Read-Host 'PFX password' -AsSecureString
-        $plain = [Runtime.InteropServices.Marshal]::PtrToStringUni(
-            [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($pw))
-        & $signtool.FullName sign /fd SHA256 /f $PfxPath /p $plain /tr $TimestampUrl /td SHA256 /d easy-dpi $exe
-        $plain = $null
+        $ptr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($pw)
+        try {
+            $plain = [Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
+            & $signtool.FullName sign /fd SHA256 /f $PfxPath /p $plain /tr $TimestampUrl /td SHA256 /d easy-dpi $exe
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr)
+            $plain = $null
+        }
     } else {
         $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
             Where-Object Subject -eq $CertSubject | Sort-Object NotAfter -Descending | Select-Object -First 1
-        if (-not $cert) {
-            Write-Host "Creating self-signed test certificate '$CertSubject' in CurrentUser\My"
-            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject `
-                -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 3072 `
-                -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(3)
-        }
+        if (-not $cert) { throw "No code-signing certificate '$CertSubject' in CurrentUser\My (the updater pins its thumbprint)." }
         & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint /s My /tr $TimestampUrl /td SHA256 /d easy-dpi $exe
     }
     if ($LASTEXITCODE) { throw 'signing failed' }
     $sig = Get-AuthenticodeSignature $exe
-    Write-Host "Signature: $($sig.Status) ($($sig.SignerCertificate.Subject)); timestamped: $([bool]$sig.TimeStamperCertificate)"
+    $thumb = $sig.SignerCertificate.Thumbprint
+    Write-Host "Signature: $($sig.Status) ($($sig.SignerCertificate.Subject), $thumb); timestamped: $([bool]$sig.TimeStamperCertificate)"
+    if ($sig.Status -eq 'HashMismatch' -or -not $thumb) { throw 'the signature is broken' }
+    if ($pinned -notcontains $thumb) { throw "signer $thumb is not in PINNED_SIGNERS ($($pinned -join ', ')): installed copies would refuse this update" }
 }
 
+$dist = Join-Path $PSScriptRoot 'dist'
+New-Item -ItemType Directory -Force $dist | Out-Null
 $name = "easy-dpi-$version-win-x64"
-$stage = Join-Path $PSScriptRoot "dist\$name"
+$stage = Join-Path $dist $name
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $stage 'licenses') | Out-Null
-Copy-Item $exe, README.md $stage
+Copy-Item $exe, README.md, LICENSE $stage
 Copy-Item licenses\* (Join-Path $stage 'licenses')
-$zip = Join-Path $PSScriptRoot "dist\$name.zip"
+$zip = Join-Path $dist "$name.zip"
 Remove-Item $zip -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path "$stage\*" -DestinationPath $zip
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-"$hash  $name.zip" | Set-Content "$zip.sha256" -Encoding ascii
-Write-Host "== $zip"
-Write-Host "   SHA256 $hash"
+
+# The bare exe is the auto-update asset.
+$assetExe = Join-Path $dist 'easy-dpi.exe'
+Copy-Item $exe $assetExe -Force
+
+$src = Join-Path $dist "easy-dpi-$version-source.zip"
+Remove-Item $src -Force -ErrorAction SilentlyContinue
+git archive --format=zip --prefix="easy-dpi-$version/" -o $src HEAD
+if ($LASTEXITCODE) { Write-Warning 'git archive failed; no source zip' }
+
+$sums = foreach ($f in @($zip, $assetExe, $src) | Where-Object { Test-Path $_ }) {
+    '{0}  {1}' -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLower(), (Split-Path $f -Leaf)
+}
+$sums | Set-Content (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+Write-Host "== dist\ ready:"
+$sums | ForEach-Object { Write-Host "   $_" }
