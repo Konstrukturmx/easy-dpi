@@ -26,7 +26,7 @@ toml = "1.2.3"
 tray-icon = "0.27.0"
 ureq = { version = "3.5.2", default-features = false, features = ["native-tls", "json"] }
 # `static` compiles the vendored WinDivert 2.2.2 user-mode library into the exe,
-# so only WinDivert64.sys has to sit next to the binary.
+# WinDivert64.sys is embedded too (src/driver_file.rs) and written next to the exe on first start.
 windivert = { version = "0.7.0-beta.4", features = ["static"] }
 # for ChecksumFlags (not re-exported by windivert's prelude); same version windivert uses
 windivert-sys = "0.11.0-beta.2"
@@ -38,3 +38,9 @@ strip = true
 
 [build-dependencies]
 winresource = "0.1.34"
+
+# Local copy of windivert-sys 0.11.0-beta.2 with one change: the static WinDivert library uses
+# the C runtime's memcpy/memset, so the exe can link the CRT statically (.cargo/config.toml)
+# and needs no Visual C++ Redistributable. See vendor/windivert-sys/vendor/dll/windivert.c.
+[patch.crates-io]
+windivert-sys = { path = "vendor/windivert-sys" }

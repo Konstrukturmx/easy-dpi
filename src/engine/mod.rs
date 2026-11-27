@@ -767,11 +767,18 @@ fn on_dns_seen(_wd: &Divert, sh: &Shared, pkt: Packet<'_>) {
 /// running. Stops responsively and lets `Engine::shutdown` remove the block.
 fn hosts_thread(sh: &Shared, resolvers: &[SocketAddr]) {
     let mut first = true;
+    // A write that fails (e.g. an antivirus protecting the hosts file) fails the same way every
+    // round, so it's logged once, not every 3 minutes for the whole session.
+    let mut last_err: Option<String> = None;
     while sh.running.load(Relaxed) {
         // the fixed list plus names learned at runtime (voice/media hosts), bounded
         let extra = sh.discovery.lock().pin_list(hostsfile::PINNED, hostsfile::MAX_EXTRA);
         let keep_going = || sh.running.load(Relaxed);
-        match hostsfile::apply(resolvers, &extra, &keep_going) {
+        let result = hostsfile::apply(resolvers, &extra, &keep_going);
+        if result.is_ok() && last_err.take().is_some() {
+            sh.log("DNS fix: the hosts file is writable again");
+        }
+        match result {
             Ok(entries) if !entries.is_empty() => {
                 if first {
                     sh.log(format!("DNS fix: pinned {} target names in the hosts file", entries.len()));
@@ -784,7 +791,13 @@ fn hosts_thread(sh: &Shared, resolvers: &[SocketAddr]) {
                     sh.log("DNS fix: no target name resolved via the configured resolvers yet (will retry)");
                 }
             }
-            Err(e) => sh.log(format!("DNS fix: could not write the hosts file: {e}")),
+            Err(e) => {
+                let msg = e.to_string();
+                if last_err.as_deref() != Some(msg.as_str()) {
+                    sh.log(format!("DNS fix: could not write the hosts file: {msg} (retrying quietly)"));
+                    last_err = Some(msg);
+                }
+            }
         }
         first = false;
         inc(&sh.stats.hosts_rounds); // the doctor waits for the first round before probing

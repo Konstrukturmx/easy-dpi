@@ -1,0 +1,10 @@
+easy-dpi links a modified copy of the WinDivert 2.2.2 user-mode library (LGPL-3.0-or-later),
+built from vendor/windivert-sys (windivert-sys 0.11.0-beta.2).
+
+The only change: in vendor/windivert-sys/vendor/dll/windivert.c the library's own memcpy/memset
+definitions are skipped when WINDIVERT_USE_CRT_MEM is defined (the static build defines it), so
+the C runtime's versions are used. This lets easy-dpi link the C runtime statically.
+
+The complete corresponding source, including this modified copy, is in the easy-dpi source
+archive (easy-dpi-<version>-source.zip) and the git repository, so you can rebuild and relink
+easy-dpi with your own version of WinDivert. See LICENSE-windivert.txt for the licence text.

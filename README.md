@@ -2,7 +2,7 @@
 
 A targeted DPI bypass for Windows 10/11 x64. It changes **only the connections it is aimed at**, a built-in list of target domains plus any you add, and leaves every other connection alone. It is built on WinDivert 2.2 with an egui window and a tray icon.
 
-It is a single file: `easy-dpi.exe`. WinDivert is linked into it, and `WinDivert64.sys` is embedded and written next to the exe the first time the engine starts.
+It is a single file: `easy-dpi.exe`. WinDivert and the C runtime are linked into it (no Visual C++ Redistributable needed), and `WinDivert64.sys` is embedded and written next to the exe the first time the engine starts.
 
 ## Download
 
