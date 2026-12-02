@@ -111,8 +111,25 @@ fn push_u16(v: &mut Vec<u8>, x: u16) {
 /// A plausible TLS 1.3 ClientHello for `host`, padded to 517 bytes (Chrome's classic size).
 /// The DPI box reads it; the server never accepts it (low TTL / bad checksum / old SEQ).
 pub fn fake_client_hello(host: &str) -> Vec<u8> {
+    client_hello(host, 0)
+}
+
+/// A ClientHello as large as a post-quantum browser's (~1.9 KB), so it leaves in two TCP segments
+/// with the host name in the second one. That's what the real app sends, and it exercises the
+/// hold-and-release path, which a one-packet hello never touches.
+pub fn large_client_hello(host: &str) -> Vec<u8> {
+    client_hello(host, 1400)
+}
+
+/// `lead`: bytes of padding extension placed before the host name (0 = none, total 517 bytes).
+fn client_hello(host: &str, lead: usize) -> Vec<u8> {
     let h = host.as_bytes();
     let mut ext = Vec::new();
+    if lead > 0 {
+        push_u16(&mut ext, 0x0015);
+        push_u16(&mut ext, lead as u16);
+        ext.resize(ext.len() + lead, 0);
+    }
     // server_name
     push_u16(&mut ext, 0x0000);
     push_u16(&mut ext, (h.len() + 5) as u16);
@@ -175,6 +192,14 @@ mod tests {
         assert_eq!(f.len(), 517);
         let h = parse_client_hello(&f);
         assert_eq!(h.host(&f), Some(&b"www.google.com"[..]));
+    }
+
+    #[test]
+    fn large_hello_puts_the_name_in_the_second_segment() {
+        let f = large_client_hello("gateway.discord.gg");
+        assert_eq!(parse_client_hello(&f).host(&f), Some(&b"gateway.discord.gg"[..]));
+        assert!(f.len() > 1460 && f.len() < 2 * 1300, "two segments: {}", f.len());
+        assert_eq!(parse_client_hello(&f[..1460]), Hello::Truncated);
     }
 
     #[test]

@@ -7,11 +7,13 @@ use super::{Addr, Divert, Shared, inc, packet, send_edited};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 /// How long to wait for one resolver before asking the next.
 const PER_SERVER_TIMEOUT: Duration = Duration::from_millis(800);
+
+const MAX_PENDING: usize = 4096;
 
 struct Pending {
     orig_id: u16,
@@ -28,14 +30,21 @@ pub(super) struct Proxy {
     socket: UdpSocket,
     servers: Vec<SocketAddr>,
     pending: Mutex<HashMap<u16, Pending>>,
-    next_id: AtomicU16,
+}
+
+/// `true` if `reply` is a DNS response to `question` (same name; the id was matched already).
+fn is_answer(reply: &[u8], question: &[u8]) -> bool {
+    match (super::dns::parse(reply), super::dns::parse(question)) {
+        (Some(r), Some(q)) => super::dns::answers_question(&r, q.id, &q.qname),
+        _ => false,
+    }
 }
 
 impl Proxy {
     pub fn new(servers: Vec<SocketAddr>) -> Result<Self, String> {
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("DNS fix socket: {e}"))?;
         socket.set_read_timeout(Some(Duration::from_millis(250))).map_err(|e| e.to_string())?;
-        Ok(Self { socket, servers, pending: Mutex::new(HashMap::new()), next_id: AtomicU16::new(1) })
+        Ok(Self { socket, servers, pending: Mutex::new(HashMap::new()) })
     }
 
     /// Our socket's port, excluded from the divert filter so the proxy never catches itself.
@@ -48,16 +57,30 @@ impl Proxy {
         if payload.len() < 12 {
             return;
         }
-        let id = self.next_id.fetch_add(1, Relaxed);
         let orig_id = u16::from_be_bytes([payload[0], payload[1]]);
         let mut question = payload.to_vec();
-        question[..2].copy_from_slice(&id.to_be_bytes());
         // Register before sending: a fast (or local) resolver can answer before `send_to` returns.
-        let wire = question.clone();
-        self.pending.lock().insert(
-            id,
-            Pending { orig_id, packet: packet.to_vec(), addr: addr.clone(), question, server: 0, sent: Instant::now() },
-        );
+        let wire = {
+            let mut pending = self.pending.lock();
+            if pending.len() >= MAX_PENDING {
+                inc(&sh.stats.dns_failed); // Windows will ask again
+                return;
+            }
+            // random, so a forged answer can't guess it
+            let id = loop {
+                let id = super::dns::random_id();
+                if !pending.contains_key(&id) {
+                    break id;
+                }
+            };
+            question[..2].copy_from_slice(&id.to_be_bytes());
+            let wire = question.clone();
+            pending.insert(
+                id,
+                Pending { orig_id, packet: packet.to_vec(), addr: addr.clone(), question, server: 0, sent: Instant::now() },
+            );
+            wire
+        };
         if self.socket.send_to(&wire, self.servers[0]).is_err() {
             inc(&sh.stats.errors);
         }
@@ -65,6 +88,8 @@ impl Proxy {
 
     /// Receives resolver answers and injects them; retries the next resolver on timeout.
     pub fn run(&self, wd: &Divert, sh: &Shared) {
+        // without answers, diverted queries must not pile up either
+        let _stop = super::StopCapture { wd, sh, name: "dns-answers" };
         let mut buf = [0u8; 4096];
         while sh.running.load(Relaxed) {
             if let Ok((n, from)) = self.socket.recv_from(&mut buf)
@@ -72,7 +97,12 @@ impl Proxy {
                 && self.servers.contains(&from)
             {
                 let id = u16::from_be_bytes([buf[0], buf[1]]);
-                let pending = self.pending.lock().remove(&id);
+                // only a real answer to that very question may take it
+                let pending = {
+                    let mut pending = self.pending.lock();
+                    let ok = pending.get(&id).is_some_and(|pd| is_answer(&buf[..n], &pd.question));
+                    if ok { pending.remove(&id) } else { None }
+                };
                 if let Some(pd) = pending {
                     self.answer(wd, sh, pd, &mut buf[..n]);
                 }
@@ -115,5 +145,22 @@ impl Proxy {
             inc(&sh.stats.dns_failed); // Windows will ask again
             false
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::dns::{build_query, tests::response};
+
+    #[test]
+    fn only_a_response_to_the_same_question_counts() {
+        let q = build_query(7, "gateway.discord.gg");
+        assert!(is_answer(&response(7, "gateway.discord.gg", &[[1, 2, 3, 4]]), &q));
+        assert!(is_answer(&response(7, "Gateway.Discord.gg", &[]), &q));
+        assert!(!is_answer(&response(7, "evil.com", &[[1, 2, 3, 4]]), &q));
+        assert!(!is_answer(&response(8, "gateway.discord.gg", &[]), &q));
+        assert!(!is_answer(&q, &q), "a question isn't an answer");
+        assert!(!is_answer(b"junk", &q));
     }
 }

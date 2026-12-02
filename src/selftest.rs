@@ -6,7 +6,7 @@
 
 use crate::engine::{dns, tls};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,23 +41,6 @@ impl Reach {
     }
 }
 
-/// Builds a standard recursive A query (id + RD flag + one question).
-pub fn build_query(id: u16, name: &str) -> Vec<u8> {
-    let mut b = Vec::with_capacity(17 + name.len());
-    b.extend_from_slice(&id.to_be_bytes());
-    b.extend_from_slice(&0x0100u16.to_be_bytes()); // recursion desired
-    b.extend_from_slice(&1u16.to_be_bytes()); // 1 question
-    b.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // no answers/authority/additional
-    for label in name.split('.').filter(|l| !l.is_empty()) {
-        b.push(label.len() as u8);
-        b.extend_from_slice(label.as_bytes());
-    }
-    b.push(0);
-    b.extend_from_slice(&1u16.to_be_bytes()); // type A
-    b.extend_from_slice(&1u16.to_be_bytes()); // class IN
-    b
-}
-
 /// Classifies the first read of a TLS response. `buf` holds the first `Ok(n)` bytes.
 ///
 /// Only a TLS **Handshake** record (first byte 0x16, i.e. the ServerHello) counts as reaching
@@ -77,7 +60,7 @@ pub fn classify_read(result: std::io::Result<usize>, buf: &[u8]) -> Reach {
 }
 
 /// Opens a TCP+TLS handshake to `ip:443` with SNI `host` and classifies the outcome.
-/// Sends a real ClientHello and reads the server's reply; it never completes the handshake.
+/// Sends a real ClientHello, as large as the target app's (two packets), and reads the server's reply; it never completes the handshake.
 pub fn probe_tls(ip: Ipv4Addr, host: &str) -> Reach {
     let addr = SocketAddr::from((ip, 443));
     let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
@@ -86,7 +69,7 @@ pub fn probe_tls(ip: Ipv4Addr, host: &str) -> Reach {
     };
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
-    if stream.write_all(&tls::fake_client_hello(host)).is_err() {
+    if stream.write_all(&tls::large_client_hello(host)).is_err() {
         return Reach::Reset;
     }
     let mut buf = [0u8; 16];
@@ -140,27 +123,7 @@ impl Probe {
 }
 
 fn resolve_all(name: &str, resolvers: &[SocketAddr]) -> Vec<Ipv4Addr> {
-    for &s in resolvers {
-        let ips = resolve_all_via(name, s);
-        if !ips.is_empty() {
-            return ips;
-        }
-    }
-    Vec::new()
-}
-
-fn resolve_all_via(name: &str, server: SocketAddr) -> Vec<Ipv4Addr> {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return Vec::new() };
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-    let id = (std::process::id() as u16) ^ 0x55aa;
-    if sock.send_to(&build_query(id, name), server).is_err() {
-        return Vec::new();
-    }
-    let mut buf = [0u8; 2048];
-    let Ok((n, _)) = sock.recv_from(&mut buf) else { return Vec::new() };
-    dns::parse(&buf[..n])
-        .map(|m| m.answers.into_iter().filter_map(|ip| if let IpAddr::V4(v4) = ip { Some(v4) } else { None }).collect())
-        .unwrap_or_default()
+    resolvers.iter().filter_map(|&s| dns::query_a(name, s, Duration::from_secs(2))).find(|ips| !ips.is_empty()).unwrap_or_default()
 }
 
 pub fn run(resolvers: &[SocketAddr]) -> Probe {
@@ -349,21 +312,6 @@ pub fn verdict(p: &Probe, our_desync_worked: bool) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn query_has_header_and_qname() {
-        let q = build_query(0x1234, "discord.com");
-        assert_eq!(&q[..2], &[0x12, 0x34]);
-        assert_eq!(&q[2..4], &[0x01, 0x00]); // RD
-        assert_eq!(&q[4..6], &[0x00, 0x01]); // 1 question
-        // qname: 7 "discord" 3 "com" 0
-        assert_eq!(&q[12..13], &[7]);
-        assert_eq!(&q[13..20], b"discord");
-        assert_eq!(q[20], 3);
-        assert_eq!(&q[21..24], b"com");
-        assert_eq!(q[24], 0);
-        assert_eq!(&q[25..], &[0, 1, 0, 1]); // A, IN
-    }
 
     #[test]
     fn read_classification() {

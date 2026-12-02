@@ -428,7 +428,7 @@ fn flush_dns_cache(sh: &Shared) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let ok = std::process::Command::new("ipconfig")
+        let ok = std::process::Command::new(crate::winpath::system_tool("ipconfig.exe"))
             .arg("/flushdns")
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output()
@@ -472,6 +472,7 @@ struct Holds {
 }
 
 fn tls_thread(wd: &Divert, sh: &Shared, holds: &Holds) {
+    let _stop = StopCapture { wd, sh, name: "tls" };
     let mut buf = vec![0u8; 0xFFFF + 40];
     let mut errors = ErrorBudget::default();
     loop {
@@ -499,16 +500,28 @@ fn tls_thread(wd: &Divert, sh: &Shared, holds: &Holds) {
         release(wd, sh, h);
     }
     holds.wake.notify_all();
-    drop(t);
-    stop_capturing_if_still_running(wd, sh, "tls");
 }
 
-/// A divert handle whose worker gave up (error budget) would keep queueing — i.e. dropping —
+/// Ends the capture however the worker ends, including a panic: without it every new HTTPS
+/// connection on the PC would stall until Stop.
+struct StopCapture<'a> {
+    wd: &'a Divert,
+    sh: &'a Shared,
+    name: &'static str,
+}
+
+impl Drop for StopCapture<'_> {
+    fn drop(&mut self) {
+        stop_capturing_if_still_running(self.wd, self.sh, self.name);
+    }
+}
+
+/// A divert handle whose worker gave up (error budget, panic) would keep queueing — i.e. dropping —
 /// every matching packet until Stop. Shut its receive side so that traffic flows normally.
 fn stop_capturing_if_still_running(wd: &Divert, sh: &Shared, name: &str) {
     if sh.running.load(Relaxed) {
         let _ = wd.shutdown_handle().shutdown_recv();
-        sh.log(format!("{name}: handler stopped after repeated errors; that traffic now flows unchanged"));
+        sh.log(format!("{name}: handler stopped unexpectedly; that traffic now flows unchanged"));
     }
 }
 
@@ -812,6 +825,7 @@ fn hosts_thread(sh: &Shared, resolvers: &[SocketAddr]) {
 }
 
 fn dns_fix_thread(wd: &Divert, sh: &Shared, proxy: &dnsproxy::Proxy) {
+    let _stop = StopCapture { wd, sh, name: "dns-fix" };
     let mut buf = vec![0u8; 0xFFFF + 40];
     let mut errors = ErrorBudget::default();
     loop {
@@ -828,7 +842,6 @@ fn dns_fix_thread(wd: &Divert, sh: &Shared, proxy: &dnsproxy::Proxy) {
             }
         }
     }
-    stop_capturing_if_still_running(wd, sh, "dns-fix");
 }
 
 fn on_dns_query(wd: &Divert, sh: &Shared, pkt: Packet<'_>, proxy: &dnsproxy::Proxy) {

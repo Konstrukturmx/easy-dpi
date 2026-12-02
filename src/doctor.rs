@@ -8,7 +8,7 @@
 use crate::config::Config;
 use crate::engine::domains::DomainSet;
 use crate::presets;
-use crate::selftest::{Block, HostReport, Verdict, preset_order};
+use crate::selftest::{Block, HostReport, Verdict, dominant_block, preset_order};
 #[cfg(test)]
 use crate::selftest::Reach;
 use std::path::PathBuf;
@@ -112,6 +112,91 @@ pub fn remedy_plan_for(cfg: &Config, block: Option<Block>) -> Vec<Remedy> {
         }
     }
     plan
+}
+
+/// The result of testing one set of settings.
+#[derive(Debug, Clone)]
+pub struct Trial {
+    pub verdict: Verdict,
+    pub poisoned: bool,
+    /// The main target endpoint works (and isn't left with a poisoned lookup).
+    pub fixed: bool,
+    pub hosts: Vec<HostReport>,
+}
+
+impl Trial {
+    fn open(&self) -> usize {
+        self.hosts.iter().filter(|r| r.block == Block::Open).count()
+    }
+
+    /// Higher is better: the main endpoint first, then how many endpoints are reachable.
+    fn score(&self) -> (bool, usize) {
+        (self.fixed, self.open())
+    }
+
+    /// Nothing is left that these settings could fix. A DPI box often blocks the gateway or CDN
+    /// separately, so the main endpoint alone isn't enough. An IP block or a name nobody can
+    /// resolve isn't something a preset can change.
+    pub fn complete(&self) -> bool {
+        self.fixed && self.hosts.iter().all(|r| matches!(r.block, Block::Open | Block::IpBlocked | Block::NoDns))
+    }
+}
+
+/// What [`auto_fix`] ended with.
+pub struct FixOutcome {
+    /// The best settings found (the original ones if nothing was better).
+    pub config: Config,
+    pub trial: Trial,
+    /// `config` isn't what is running now: apply it.
+    pub reapply: bool,
+}
+
+/// Walks the remedies until every endpoint is reachable; otherwise keeps the settings that opened
+/// the most, never worse than the original ones. `try_cfg` applies and tests a config (`None` =
+/// couldn't apply it).
+pub fn auto_fix(
+    original: &Config,
+    first: Trial,
+    mut try_cfg: impl FnMut(&Config) -> Option<Trial>,
+    say: impl Fn(&str),
+) -> FixOutcome {
+    if first.complete() {
+        say("everything already gets through");
+        return FixOutcome { config: original.clone(), trial: first, reapply: false };
+    }
+    if first.verdict == Verdict::NoConnectivity {
+        say("no internet connection at all; nothing for easy-dpi to fix, settings unchanged");
+        return FixOutcome { config: original.clone(), trial: first, reapply: false };
+    }
+    let block = dominant_block(&first.hosts);
+    if let Some(b) = block {
+        say(&format!("endpoints are mostly: {}; trying the presets that suit that first", b.describe()));
+    }
+    let mut best = FixOutcome { config: original.clone(), trial: first, reapply: false };
+    let mut improved = false;
+    let mut cfg = original.clone();
+    for remedy in remedy_plan_for(original, block) {
+        if !remedy.apply(&mut cfg) {
+            continue; // already in that state
+        }
+        say(&format!("trying: {}", remedy.describe()));
+        best.reapply = true; // until this one proves better
+        let Some(trial) = try_cfg(&cfg) else { break };
+        if trial.score() > best.trial.score() {
+            best = FixOutcome { config: cfg.clone(), trial, reapply: false };
+            improved = true;
+        }
+        if best.trial.complete() {
+            say("the target is getting through now");
+            return best;
+        }
+    }
+    say(&if improved {
+        format!("kept the settings that reach the most endpoints ({} of {})", best.trial.open(), best.trial.hosts.len())
+    } else {
+        "nothing worked better; your previous settings are kept; see the findings".into()
+    });
+    best
 }
 
 /// Findings from the per-endpoint probe: endpoints no preset can fix, and a summary.
@@ -293,7 +378,7 @@ pub fn conflicting_windivert() -> bool {
 #[cfg(windows)]
 fn service_exists(name: &str) -> bool {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("sc.exe")
+    std::process::Command::new(crate::winpath::system_tool("sc.exe"))
         .args(["query", name])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
@@ -435,5 +520,66 @@ mod tests {
     fn working_is_ok() {
         let f = advise(&Verdict::Working, true, false);
         assert_eq!(f[0].severity, Severity::Ok);
+    }
+
+    fn trial(fixed: bool, blocks: &[Block]) -> Trial {
+        let hosts = blocks
+            .iter()
+            .map(|&block| HostReport { host: "x", system_ip: None, trusted_ip: None, system: Reach::Reset, trusted: Reach::Reset, block })
+            .collect();
+        let verdict = if fixed { Verdict::Working } else { Verdict::TlsBlocked { our_desync_worked: true } };
+        Trial { verdict, poisoned: false, fixed, hosts }
+    }
+
+    #[test]
+    fn auto_fix_goes_on_until_every_endpoint_is_open() {
+        use Block::{IpBlocked, Open, TlsReset};
+        assert!(!trial(true, &[Open, TlsReset]).complete(), "the main endpoint alone isn't enough");
+        assert!(trial(true, &[Open, IpBlocked]).complete(), "no preset fixes an IP block");
+        assert!(!trial(false, &[Open]).complete());
+
+        let mut tried = 0;
+        let out = auto_fix(
+            &Config::default(),
+            trial(true, &[Open, TlsReset]),
+            |_| {
+                tried += 1;
+                Some(if tried == 2 { trial(true, &[Open, Open]) } else { trial(false, &[Open, TlsReset]) })
+            },
+            |_| {},
+        );
+        assert!(tried == 2 && out.trial.complete() && !out.reapply);
+    }
+
+    #[test]
+    fn auto_fix_keeps_the_best_and_never_ends_worse() {
+        use Block::{Open, TlsReset};
+        let original = Config::default();
+        // every preset is worse: the original comes back
+        let out = auto_fix(&original, trial(true, &[Open, TlsReset]), |_| Some(trial(false, &[TlsReset, TlsReset])), |_| {});
+        assert!(out.reapply && out.trial.fixed);
+        assert_eq!(presets::current(&out.config), presets::current(&original));
+        // one preset is better but not perfect: it's kept, and re-applied after the rest failed
+        let mut best_id = None;
+        let mut n = 0;
+        let out = auto_fix(
+            &original,
+            trial(false, &[TlsReset, TlsReset, TlsReset]),
+            |c| {
+                n += 1;
+                if n == 2 {
+                    best_id = presets::current(c).map(|p| p.id);
+                    return Some(trial(true, &[Open, Open, TlsReset]));
+                }
+                Some(trial(false, &[Open, TlsReset, TlsReset]))
+            },
+            |_| {},
+        );
+        assert!(out.reapply && best_id.is_some());
+        assert_eq!(presets::current(&out.config).map(|p| p.id), best_id);
+        // no connection, or already fine: nothing is tried
+        let off = Trial { verdict: Verdict::NoConnectivity, ..trial(false, &[TlsReset]) };
+        assert!(!auto_fix(&original, off, |_| panic!("must not change anything"), |_| {}).reapply);
+        assert!(!auto_fix(&original, trial(true, &[Open]), |_| panic!("must not change anything"), |_| {}).reapply);
     }
 }

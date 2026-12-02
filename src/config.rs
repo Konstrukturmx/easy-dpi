@@ -71,6 +71,9 @@ pub struct Config {
     pub learned_hosts: Vec<String>,
     /// Release tag of the last update installed (guards against a release whose exe is older than its tag).
     pub last_update_tag: String,
+    /// The exe that update was installed into. The settings are shared with the startup copy in
+    /// Program Files, which must still get the update. Empty (older versions) = any exe.
+    pub last_update_exe: String,
 }
 
 impl Default for Config {
@@ -103,11 +106,33 @@ impl Default for Config {
             auto_update: true,
             learned_hosts: Vec::new(),
             last_update_tag: String::new(),
+            last_update_exe: String::new(),
         }
     }
 }
 
 impl Config {
+    /// The tag last installed into `exe` (empty = none).
+    pub fn last_update_for(&self, exe: &std::path::Path) -> &str {
+        let same = self.last_update_exe.is_empty() || self.last_update_exe.eq_ignore_ascii_case(&exe.display().to_string());
+        if same { &self.last_update_tag } else { "" }
+    }
+
+    /// Copies from `from` only what the automatic fixer may change (the preset's desync settings
+    /// and the DNS-fix switch), leaving every other setting alone.
+    pub fn take_fixable_settings(&mut self, from: &Config) {
+        self.split = from.split;
+        self.split_at = from.split_at;
+        self.reverse_split = from.reverse_split;
+        self.fake_low_ttl = from.fake_low_ttl;
+        self.auto_ttl = from.auto_ttl;
+        self.fixed_ttl = from.fixed_ttl;
+        self.fake_bad_checksum = from.fake_bad_checksum;
+        self.fake_wrong_seq = from.fake_wrong_seq;
+        self.fake_repeats = from.fake_repeats;
+        self.dns_fix = from.dns_fix;
+    }
+
     /// Parsed `dns_servers`; IPv4 only (the app's resolver socket is IPv4).
     pub fn dns_server_addrs(&self) -> Result<Vec<SocketAddr>, String> {
         let list: Vec<SocketAddr> = self
@@ -217,6 +242,30 @@ mod tests {
         assert!(!back.split);
         assert!(!back.app_only);
         assert_eq!(back.dns_servers, Config::default().dns_servers);
+    }
+
+    #[test]
+    fn each_copy_of_the_exe_gets_the_update() {
+        let (here, startup) = (std::path::Path::new(r"D:\dl\easy-dpi.exe"), std::path::Path::new(r"C:\Program Files\easy-dpi\easy-dpi.exe"));
+        let mut c = Config { last_update_tag: "v1.2.0".into(), last_update_exe: here.display().to_string(), ..Config::default() };
+        assert_eq!(c.last_update_for(here), "v1.2.0");
+        assert_eq!(c.last_update_for(std::path::Path::new(r"d:\DL\easy-dpi.exe")), "v1.2.0");
+        assert_eq!(c.last_update_for(startup), "", "installed only into the other copy");
+        c.last_update_exe.clear(); // written by 1.1.0
+        assert_eq!(c.last_update_for(startup), "v1.2.0");
+    }
+
+    #[test]
+    fn the_auto_fixer_leaves_other_settings_alone() {
+        for p in crate::presets::PRESETS {
+            let mut fixed = Config { dns_fix: false, ..Config::default() };
+            p.apply(&mut fixed);
+            let mut c = Config { auto_update: false, target_path: "x".into(), start_on_launch: false, ..Config::default() };
+            c.extra_domains.push("cdn.example.net".into());
+            c.take_fixable_settings(&fixed);
+            assert_eq!(crate::presets::current(&c), Some(p), "every preset field is copied");
+            assert!(!c.dns_fix && !c.auto_update && !c.start_on_launch && c.target_path == "x" && c.extra_domains.len() == 1);
+        }
     }
 
     #[test]

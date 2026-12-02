@@ -64,7 +64,7 @@ fn main() {
         .set_manifest(MANIFEST)
         .set("ProductName", "easy-dpi")
         .set("FileDescription", "Targeted DPI bypass")
-        .set("LegalCopyright", "LGPL-3.0-or-later; includes WinDivert (LGPL-3.0)");
+        .set("LegalCopyright", "MIT; includes WinDivert (LGPL-3.0)");
     // Only the GUI binary gets the admin manifest, so `cargo test` still runs unelevated.
     res.compile_for("easy-dpi").expect("resource compile (needs the Windows SDK rc.exe)");
 }

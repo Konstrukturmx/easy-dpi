@@ -11,3 +11,4 @@ pub mod startup;
 pub mod updater;
 pub mod sysdns;
 pub mod netenv;
+pub mod winpath;

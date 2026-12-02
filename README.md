@@ -28,7 +28,7 @@ One signed exe and no installer: every other connection on your PC is left exact
 | 🔒 **Encrypted DNS in one click** | Cloudflare `1.1.1.1` with DNS over HTTPS for IPv4 and IPv6, plus a one-click Restore. |
 | 🧭 **Finds Discord itself** | Stable, PTB, Canary and Development are found even though their folder changes with every Discord update. |
 | 🛡️ **Warns about conflicts** | VPNs, other apps using Discord's domains, and antivirus traffic scanning are detected and explained. |
-| 🪶 **Light** | 0% CPU while idle in the tray, about 3 MB private memory, and no measurable delay for other connections. |
+| 🪶 **Light** | Almost no CPU while idle in the tray (about 0.04% measured) and no measurable delay for other connections. |
 
 ## Screenshots
 
@@ -69,7 +69,7 @@ Get-FileHash .\easy-dpi.exe -Algorithm SHA256
 (Get-AuthenticodeSignature .\easy-dpi.exe).SignerCertificate.Thumbprint   # 0ED8071EB74B16FA6EEC1EE58917F043219DF7EB
 ```
 
-The certificate (`CN=discord-dpi test signing`) is the project's own self-signed one. It proves the file is unmodified and is what the updater checks, but it is not a trusted CA certificate, so SmartScreen may still warn on first run. Some antivirus products flag any WinDivert-based tool by heuristics. VirusTotal report for v1.0: [0 / 69](https://www.virustotal.com/gui/file/91b9ee2d2f83c0f64d6fce8206e2b8b12be57725014be022be74120d45475eaa).
+The certificate (`CN=discord-dpi test signing`) is the project's own self-signed one. It proves the file is unmodified and is what the updater checks, but it is not a trusted CA certificate, so SmartScreen may still warn on first run. Some antivirus products flag any WinDivert-based tool by heuristics. VirusTotal report for v1.1.1 (`easy-dpi.exe`, scanned 2 Dec 2026): [0 / 69 detections](https://www.virustotal.com/gui/file/062c8faf5fb09d1845b87a796c67eb498ba8fa461557111a1e4070dd9a4f0da6).
 
 ## Presets
 
@@ -149,7 +149,7 @@ Some ISPs drop or fake DNS lookups for blocked names on port 53, whichever serve
 The fix has two parts, so it keeps working even where it can't see the queries:
 
 1. **Packet redirect (WinDivert).** Outbound DNS queries for target names are answered by the app. This is the lightest path, but it only works when the app actually *sees* the queries as plain UDP/53 packets.
-2. **Hosts-file pin.** The app also resolves the main target names through the unfiltered resolvers and pins them in the Windows `hosts` file, inside a marked block that is rewritten on Start and removed on Stop. The `hosts` file sits in front of every lookup, so this holds even when something else owns DNS: a security suite or VPN that intercepts DNS, DNS sent over IPv6, or a local resolver on loopback. Dynamic per-region media hosts can't be pinned this way.
+2. **Hosts-file pin.** The app also resolves the main target names through the unfiltered resolvers and pins them in the Windows `hosts` file, inside a marked block that is written on Start, updated only when an address changes, and removed on Stop. The `hosts` file sits in front of every lookup, so this holds even when something else owns DNS: a security suite or VPN that intercepts DNS, DNS sent over IPv6, or a local resolver on loopback. Dynamic per-region media hosts can't be pinned this way.
 
 If an antivirus both hides DNS from the app **and** protects the `hosts` file (Kaspersky does both), neither part can take effect; use the **Windows DNS button** or see **Antivirus** below.
 
@@ -164,7 +164,7 @@ The **Diagnostics** section of the window tests whether the target actually gets
   - resolves the target through the trusted resolvers *and* through the system resolver, so DNS poisoning is caught by the mismatch;
   - opens a real TLS handshake to a target server and to a neutral control site, so a general outage is told apart from target-specific blocking;
   - because the probe sends a real target ClientHello, it can tell whether the engine's own desync fired, which separates "our trick failed" from "something downstream still reset it".
-- **Fix the target automatically** runs the test and, if the target is blocked, changes **only easy-dpi's own settings**: it turns the DNS fix on, then tries each preset, restarting and re-testing after each, and stops as soon as the target connects. If nothing works, your previous settings are put back; with no internet at all it changes nothing.
+- **Fix the target automatically** runs the test and, if the target is blocked, changes **only easy-dpi's own settings**: it turns the DNS fix on, then tries each preset, restarting and re-testing every endpoint after each, and stops as soon as all of them connect. Otherwise it keeps the settings that reach the most endpoints, or your previous ones if nothing was better; with no internet at all it changes nothing.
 
 It never changes antivirus or firewall settings.
 
@@ -213,10 +213,10 @@ When the Diagnostics find that the engine's desync is firing but the target is s
 <details>
 <summary><b>Startup, tray and command line</b></summary>
 
-- **Run at Windows startup** creates the Task Scheduler task `easy-dpi`. It runs at your logon with highest privileges, so there's no UAC prompt.
+- **Run at Windows startup** copies easy-dpi (unless a signed copy is already there) to `C:\Program Files\easy-dpi` and creates the Task Scheduler task `easy-dpi`, which runs that copy at your logon with highest privileges, so there's no UAC prompt. The copy is needed because an exe in an ordinary folder could be replaced by another program. It must be signed. If your antivirus has an exception for easy-dpi, add this path too.
   - The task has no 72-hour time limit, runs on battery, and uses normal priority.
-  - Unticking the option deletes the task.
-  - If you move the exe, untick and tick it again so the task points at the new path.
+  - Unticking the option deletes the task and the copy. If you untick it from the copy itself, the unused copy stays; delete the folder by hand.
+  - The copy updates itself like any other. To replace it by hand, untick and tick the option from the new exe.
 - **Starting state:** the app starts in the tray with the engine **already running**, at logon or when you launch it by hand. To turn that off, untick "Start the engine automatically when easy-dpi launches"; the engine then comes back in whatever state it was in when you quit.
 - **Tray icon:**
   - Left-click opens the window; the right-click menu has Open, Start/Stop and Quit.
@@ -250,9 +250,8 @@ When Windows shuts down, restarts or signs out, the hosts-file DNS pins are remo
 |---|---|
 | Target blocked without the app | DNS for target names dropped on port 53; TLS reset by host name |
 | Target desktop app with the app | Updater passed and logged in; 0 hold timeouts, 0 DNS failures, 0 errors |
-| CPU, tray only, idle | 0.000% over 10 s |
+| CPU, engine running, everyday use | about 0.035% of one core over 400 s |
 | CPU under load | at most 0.26 ms per non-target HTTPS handshake (60 handshakes: one 15.6 ms timer tick) |
-| RAM | 13.6 MB working set, 3.0 MB private (window closed) |
 | Non-target TLS handshake time | median 0.133 s with the app vs 0.134 s without |
 | Target DNS lookup through the app | 0.11–0.16 s |
 
@@ -273,7 +272,7 @@ cargo test --lib
 - **Publishing a release:**
   1. Bump `version` in `Cargo.toml`, add a section to `CHANGELOG.md`, and commit.
   2. Run `release.ps1`.
-  3. Create a GitHub release whose tag is that version (`v1.1.0`), with the notes from `docs/release-notes/`.
+  3. Create a GitHub release whose tag is that version (`v1.1.1`), with the notes from `docs/release-notes/`.
   4. Upload the four files from `dist\`. The exe asset must be named `easy-dpi.exe`.
 - **Signing:** the script signs with `CN=discord-dpi test signing` from `Cert:\CurrentUser\My` and timestamps via DigiCert. It refuses to finish unless the signer's thumbprint is in `PINNED_SIGNERS` in `src\updater.rs`, because installed copies would reject the update otherwise. To switch certificates, ship one release that pins both the old and the new thumbprint, signed with the old one.
 - A self-signed certificate does **not** remove SmartScreen or antivirus warnings; only a trusted CA certificate does, ideally EV.

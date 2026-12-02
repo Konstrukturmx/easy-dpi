@@ -2,6 +2,30 @@
 
 All notable changes to easy-dpi. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-02
+
+### Security
+
+- **Run at Windows startup** now runs a copy in `C:\Program Files\easy-dpi`, which only administrators can change. Before, the task started the exe from wherever it was, so another program could replace it and get administrator rights at logon. An existing task is moved over on the next launch; turning the option off removes the task, and the copy too unless that copy is what is running. The copy must be signed.
+- **Updates** are verified again at install time, in their final place, and locked until the new version has started. If the check fails, the previous exe is put back.
+- **DNS pins and the DNS proxy** accept an answer only if its ID, name and (for pins) sender match the question. IDs are random.
+- System tools and folders are found through Windows instead of environment variables or the exe's own folder.
+
+### Changed
+
+- **Hosts file:** it is rewritten only when an address really changes. Before, it was rewritten about every 3 minutes, because Discord's DNS rotates its answers. A pinned address is also kept when no resolver answers.
+- **DNS pins** are looked up in parallel, so they are ready sooner after Start. `cdn.discord.com`, which doesn't resolve, is no longer pinned.
+- **Fix the target automatically** tests every Discord endpoint, not only `discord.com`, and keeps the settings that reach the most of them.
+- **Self-test:** the probes now send a large two-packet handshake like Discord's own.
+- The exe is about 1.2 MB smaller (full link-time optimisation).
+
+### Fixed
+
+- Settings changed while the automatic fix runs are no longer undone.
+- If a handshake or DNS worker ever crashes, its traffic flows normally again instead of stalling until Stop.
+- "Reset engine settings" no longer forgets which update was installed last.
+- The exe's licence text says MIT, like the project.
+
 ## [1.1.0] - 2026-11-27
 
 ### Added

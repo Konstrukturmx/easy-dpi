@@ -12,9 +12,11 @@
 //! any line outside that block.
 
 use crate::engine::dns;
+use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub const BEGIN: &str = "# >>> easy-dpi (auto-generated; removed when the engine stops) >>>";
@@ -35,54 +37,81 @@ pub const PINNED: &[&str] = &[
     "discord.gg",
     "cdn.discordapp.com",
     "media.discordapp.net",
-    "cdn.discord.com",
     "discordstatus.com",
     "status.discord.com",
 ];
 
 /// `%SystemRoot%\System32\drivers\etc\hosts`.
 pub fn path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    PathBuf::from(root).join("System32").join("drivers").join("etc").join("hosts")
+    crate::winpath::system32().join("drivers").join("etc").join("hosts")
 }
 
-fn build_query(id: u16, name: &str) -> Vec<u8> {
-    let mut b = Vec::with_capacity(17 + name.len());
-    b.extend_from_slice(&id.to_be_bytes());
-    b.extend_from_slice(&0x0100u16.to_be_bytes()); // recursion desired
-    b.extend_from_slice(&1u16.to_be_bytes()); // one question
-    b.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-    for label in name.split('.').filter(|l| !l.is_empty()) {
-        b.push(label.len() as u8);
-        b.extend_from_slice(label.as_bytes());
-    }
-    b.push(0);
-    b.extend_from_slice(&1u16.to_be_bytes()); // A
-    b.extend_from_slice(&1u16.to_be_bytes()); // IN
-    b
-}
+const LOOKUP_TIMEOUT: Duration = Duration::from_millis(800);
+/// Lookups running at the same time.
+const LOOKUP_WORKERS: usize = 8;
 
-/// Resolves one name to its IPv4 answers over the unfiltered resolvers, in order.
-fn resolve(name: &str, resolvers: &[SocketAddr]) -> Vec<Ipv4Addr> {
+/// Resolves one name over the unfiltered resolvers, in order. `None` = nobody answered;
+/// an empty list = the name has no IPv4 address.
+fn resolve(name: &str, resolvers: &[SocketAddr]) -> Option<Vec<Ipv4Addr>> {
+    let mut answered = None;
     for &server in resolvers {
-        if let Some(ips) = query_via(name, server)
-            && !ips.is_empty()
-        {
-            return ips;
+        match dns::query_a(name, server, LOOKUP_TIMEOUT) {
+            Some(ips) if !ips.is_empty() => return Some(ips),
+            Some(none) => answered = Some(none),
+            None => {}
         }
     }
-    Vec::new()
+    answered
 }
 
-fn query_via(name: &str, server: SocketAddr) -> Option<Vec<Ipv4Addr>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.set_read_timeout(Some(Duration::from_millis(800))).ok()?;
-    let id = (std::process::id() as u16) ^ 0x7c3a;
-    sock.send_to(&build_query(id, name), server).ok()?;
-    let mut buf = [0u8; 2048];
-    let (n, _) = sock.recv_from(&mut buf).ok()?;
-    let m = dns::parse(&buf[..n])?;
-    Some(m.answers.into_iter().filter_map(|ip| if let IpAddr::V4(v4) = ip { Some(v4) } else { None }).collect())
+/// `f` of every item, a few at a time, results in order.
+fn parallel<T: Send>(items: &[String], f: impl Fn(&str) -> Option<T> + Sync) -> Vec<Option<T>> {
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<T>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..LOOKUP_WORKERS.min(items.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { return mine };
+                        mine.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        for (i, r) in workers.into_iter().filter_map(|w| w.join().ok()).flatten() {
+            out[i] = r;
+        }
+    });
+    out
+}
+
+/// Which address to pin. The target's DNS rotates its answers on every lookup, so "the first one"
+/// would rewrite the hosts file every round: the pinned address stays while it's still among the
+/// answers (or nobody answered this time), otherwise the lowest one is taken.
+fn choose(previous: Option<Ipv4Addr>, answers: Option<&[Ipv4Addr]>) -> Option<Ipv4Addr> {
+    match (previous, answers) {
+        (prev, None) => prev,
+        (Some(p), Some(a)) if a.contains(&p) => Some(p),
+        (_, Some(a)) => a.iter().min().copied(),
+    }
+}
+
+/// The entries of our block in `text`.
+fn pinned_in(text: &str) -> HashMap<String, Ipv4Addr> {
+    let mut lines = text.lines().map(str::trim);
+    if !lines.any(|l| l == BEGIN) {
+        return HashMap::new();
+    }
+    lines
+        .take_while(|l| *l != END)
+        .filter_map(|l| {
+            let (ip, name) = l.split_once('\t')?;
+            Some((name.trim().to_string(), ip.parse().ok()?))
+        })
+        .collect()
 }
 
 /// Everything in `text` except our block (BEGIN..END inclusive). Line endings normalised to CRLF.
@@ -161,7 +190,9 @@ fn write_file(text: &str) -> io::Result<()> {
 /// At most this many runtime-discovered names are pinned in addition to `PINNED`.
 pub const MAX_EXTRA: usize = 48;
 
-/// The names to pin: `PINNED`, then valid, distinct `extra` names (bounded by `MAX_EXTRA`).
+/// The names to pin: `PINNED`, then valid, distinct `extra` names (bounded by `MAX_EXTRA`). The
+/// extras are sorted: `extra` comes in recency order, which changes all the time, and a different
+/// order would mean rewriting the file.
 pub fn names_to_pin(extra: &[String]) -> Vec<String> {
     let mut out: Vec<String> = PINNED.iter().map(|s| (*s).to_string()).collect();
     for e in extra {
@@ -173,26 +204,35 @@ pub fn names_to_pin(extra: &[String]) -> Vec<String> {
             out.push(e.clone());
         }
     }
+    out[PINNED.len()..].sort_unstable();
     out
 }
 
-/// Resolves every name to pin and writes the block. Returns the entries written.
-/// Names that don't resolve are left out (so a stale poisoned entry is never written).
+/// Resolves every name to pin and writes the block if it changed. Returns the pinned entries.
 /// `keep_going` is checked between lookups so Stop never waits for a slow resolver round.
-pub fn apply(resolvers: &[SocketAddr], extra: &[String], keep_going: &dyn Fn() -> bool) -> io::Result<Vec<(String, Ipv4Addr)>> {
-    let mut entries = Vec::new();
-    for name in names_to_pin(extra) {
-        if !keep_going() {
-            return Ok(Vec::new()); // stopping: don't write a partial block
-        }
-        if let Some(&ip) = resolve(&name, resolvers).first() {
-            entries.push((name, ip));
-        }
+pub fn apply(
+    resolvers: &[SocketAddr],
+    extra: &[String],
+    keep_going: &(dyn Fn() -> bool + Sync),
+) -> io::Result<Vec<(String, Ipv4Addr)>> {
+    let names = names_to_pin(extra);
+    let answers = parallel(&names, |n| if keep_going() { resolve(n, resolvers) } else { None });
+    if !keep_going() {
+        return Ok(Vec::new()); // stopping: don't write a partial block
     }
-    // Only rewrite the file when we actually resolved something; never wipe a working block
+    let existing = read_existing()?.unwrap_or_default();
+    let previous = pinned_in(&existing);
+    let entries: Vec<(String, Ipv4Addr)> = names
+        .into_iter()
+        .zip(answers)
+        .filter_map(|(name, a)| {
+            let ip = choose(previous.get(&name).copied(), a.as_deref())?;
+            Some((name, ip))
+        })
+        .collect();
+    // Only rewrite the file when there is something to pin; never wipe a working block
     // with an empty one just because the resolvers were briefly unreachable.
     if !entries.is_empty() {
-        let existing = read_existing()?.unwrap_or_default();
         let text = render(&existing, &entries);
         if text != existing {
             write_file(&text)?;
@@ -221,13 +261,46 @@ mod tests {
     }
 
     #[test]
-    fn query_is_a_well_formed_a_question() {
-        let q = build_query(0x2222, "discord.com");
-        assert_eq!(&q[..2], &[0x22, 0x22]);
-        assert_eq!(&q[2..6], &[0x01, 0x00, 0x00, 0x01]);
-        assert_eq!(&q[12..13], &[7]);
-        assert_eq!(&q[13..20], b"discord");
-        assert_eq!(&q[q.len() - 4..], &[0, 1, 0, 1]);
+    fn rotating_answers_do_not_rewrite_the_file() {
+        let (a, b, c) = (ip("162.159.128.233"), ip("162.159.135.232"), ip("162.159.138.232"));
+        assert_eq!(choose(None, Some(&[c, a, b])), Some(a), "lowest, whatever the order");
+        assert_eq!(choose(Some(b), Some(&[c, a, b])), Some(b), "still valid: kept");
+        assert_eq!(choose(Some(b), Some(&[c, a])), Some(a), "gone: replaced");
+        assert_eq!(choose(Some(b), None), Some(b), "nobody answered: kept");
+        assert_eq!(choose(Some(b), Some(&[])), None, "the name has no address any more");
+        assert_eq!(choose(None, None), None);
+        // the same round in another order renders the same file
+        let first = render("127.0.0.1\tlocalhost\r\n", &[("discord.com".into(), choose(None, Some(&[c, a])).unwrap())]);
+        let prev = pinned_in(&first);
+        let again = choose(prev.get("discord.com").copied(), Some(&[a, c]));
+        assert_eq!(render(&first, &[("discord.com".into(), again.unwrap())]), first);
+        // recency order of learned names doesn't matter either
+        let n = |v: &[&str]| names_to_pin(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(n(&["b.discord.media", "a.discord.media"]), n(&["a.discord.media", "b.discord.media"]));
+    }
+
+    #[test]
+    fn only_our_own_block_is_read_back() {
+        let t = format!("9.9.9.9\tdiscord.com\r\n{BEGIN}\r\n1.2.3.4\tdiscord.gg\r\n{END}\r\n8.8.8.8\tdis.gd\r\n");
+        assert_eq!(pinned_in(&t), HashMap::from([("discord.gg".to_string(), ip("1.2.3.4"))]));
+        assert!(pinned_in("9.9.9.9\tdiscord.com\r\n").is_empty());
+    }
+
+    #[test]
+    fn parallel_keeps_order_and_really_overlaps() {
+        let items: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+        let busy = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let r = parallel(&items, |s| {
+            peak.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            busy.fetch_sub(1, Ordering::SeqCst);
+            s.parse::<usize>().ok()
+        });
+        assert_eq!(r, (0..20).map(Some).collect::<Vec<_>>());
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((2..=LOOKUP_WORKERS).contains(&peak), "{peak}");
+        assert!(parallel(&[], |_| Some(())).is_empty());
     }
 
     #[test]

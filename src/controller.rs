@@ -19,7 +19,8 @@ use std::time::Duration;
 enum DoctorMsg {
     Progress(String),
     Hosts(Vec<HostReport>),
-    /// Apply this config and restart the engine (only the main thread owns the engine).
+    /// Apply this config's desync/DNS-fix settings and restart the engine (only the main thread
+    /// owns the engine).
     ApplyAndRestart(Box<Config>),
     Finished { verdict: Verdict, poisoned: bool },
 }
@@ -95,9 +96,18 @@ impl Controller {
                 let _ = log_tx.try_send(format!("could not check the hosts file: {e}"));
             }
         }
+        match startup::migrate() {
+            Ok(true) => {
+                let _ = log_tx.try_send("startup task now runs the copy in Program Files".into());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = log_tx.try_send(format!("startup task still runs easy-dpi from an unprotected folder: {e}"));
+            }
+        }
         let update = Arc::new(UpdateState::default());
         update.enabled.store(cfg.auto_update, Relaxed);
-        update.last_tag.lock().clone_from(&cfg.last_update_tag);
+        *update.last_tag.lock() = last_tag(&cfg);
         Self {
             cfg,
             engine: None,
@@ -323,10 +333,8 @@ impl Controller {
                 DoctorMsg::Progress(s) => self.log(s),
                 DoctorMsg::Hosts(r) => self.host_reports = r,
                 DoctorMsg::ApplyAndRestart(cfg) => {
-                    // keep what the engine learned and the user's non-engine settings current
-                    let learned = std::mem::take(&mut self.cfg.learned_hosts);
-                    self.cfg = *cfg;
-                    self.cfg.learned_hosts = learned;
+                    // anything else the user changed during the run stays as it is
+                    self.cfg.take_fixable_settings(&cfg);
                     self.save();
                     self.restart_engine();
                     if let Some(a) = &self.doctor_ack {
@@ -389,46 +397,33 @@ impl Controller {
         }
         std::thread::sleep(Duration::from_millis(400));
         let resolvers = self.cfg.dns_server_addrs().unwrap_or_default();
-        let (probe, worked) = probe_now(&resolvers, &self.stats, self.probe_ctx());
-        if is_fixed(&probe, worked, self.cfg.dns_fix) {
-            self.log("auto-fix: already working");
-            self.set_findings(Verdict::Working, false);
-            return;
-        }
-        let first = selftest::verdict(&probe, worked);
-        if first == Verdict::NoConnectivity {
-            self.log("auto-fix: no internet connection at all; settings unchanged");
-            self.set_findings(first, false);
-            return;
-        }
-        self.host_reports = selftest::probe_hosts(&resolvers);
-        let block = selftest::dominant_block(&self.host_reports);
-        self.log(format!("auto-fix: endpoints mostly {}", block.map_or("reachable", |b| b.describe())));
         let original = self.cfg.clone();
-        let mut last = (first, probe.system_dns_poisoned());
-        for remedy in doctor::remedy_plan_for(&self.cfg, block) {
-            if !remedy.apply(&mut self.cfg) {
-                continue;
-            }
-            self.log(format!("auto-fix: {}", remedy.describe()));
-            self.save();
-            self.restart_engine();
-            std::thread::sleep(Duration::from_millis(600));
-            let (probe, worked) = probe_now(&resolvers, &self.stats, self.probe_ctx());
-            last = (selftest::verdict(&probe, worked), probe.system_dns_poisoned());
-            if is_fixed(&probe, worked, self.cfg.dns_fix) {
-                self.log("auto-fix: the target is getting through now");
-                self.set_findings(Verdict::Working, false);
-                return;
-            }
+        let first = run_trial(&resolvers, &self.stats, self.probe_ctx());
+        let log = self.log_tx.clone();
+        let say = |s: &str| {
+            let _ = log.try_send(format!("auto-fix: {s}"));
+        };
+        let out = doctor::auto_fix(
+            &original,
+            first,
+            |c| {
+                self.apply_fix(c);
+                std::thread::sleep(Duration::from_millis(600));
+                Some(run_trial(&resolvers, &self.stats, self.probe_ctx()))
+            },
+            say,
+        );
+        if out.reapply {
+            self.apply_fix(&out.config);
         }
-        self.log("auto-fix: no preset worked; previous settings restored");
-        let learned = std::mem::take(&mut self.cfg.learned_hosts);
-        self.cfg = original;
-        self.cfg.learned_hosts = learned;
+        self.host_reports = out.trial.hosts;
+        self.set_findings(out.trial.verdict, out.trial.poisoned);
+    }
+
+    fn apply_fix(&mut self, c: &Config) {
+        self.cfg.take_fixable_settings(c);
         self.save();
         self.restart_engine();
-        self.set_findings(last.0, last.1);
     }
 
     fn tracking(&self) -> bool {
@@ -606,36 +601,44 @@ impl Controller {
         self.log(format!("update: installing {version} ({tag})"));
         // Remember the tag first: if this release's exe turns out older than its tag, the new
         // process won't download and install it again in a loop.
-        let previous_tag = self.cfg.last_update_tag.clone();
+        let previous = (self.cfg.last_update_tag.clone(), self.cfg.last_update_exe.clone());
         if !tag.is_empty() {
             self.cfg.last_update_tag = tag;
+            self.cfg.last_update_exe = paths.exe.display().to_string();
         }
         let was_running = self.running();
         self.stop(false); // keeps `was_running` and saves, so the new version restores the engine
-        if let Err(e) = updater::swap(&paths) {
-            self.log(format!("update: {e}; staying on {}", updater::Version::current()));
-            *self.update.status.lock() = format!("Install failed: {e}");
-            self.cfg.last_update_tag = previous_tag;
-            self.save();
-            if was_running {
-                self.start();
+        // held until the new version is running, so the verified exe can't be replaced meanwhile
+        let verified = match updater::swap_verified(&paths, &updater::verify_signer) {
+            Ok(f) => f,
+            Err(e) => {
+                self.log(format!("update: {e}; staying on {}", updater::Version::current()));
+                *self.update.status.lock() = format!("Install failed: {e}");
+                (self.cfg.last_update_tag, self.cfg.last_update_exe) = previous;
+                self.save();
+                if was_running {
+                    self.start();
+                }
+                return;
             }
-            return;
-        }
+        };
         let mut args = vec!["--after-update".to_string(), startup::MINIMIZED_ARG.to_string()];
         if was_running {
             args.push("--start".into());
         }
-        match std::process::Command::new(&paths.exe).args(&args).spawn() {
+        let spawned = std::process::Command::new(&paths.exe).args(&args).spawn();
+        drop(verified);
+        match spawned {
             Ok(_) => {
                 self.log("update: installed; restarting into the new version");
                 self.quit = true;
             }
             Err(e) => {
                 // roll back so the next launch still works
-                let _ = std::fs::rename(&paths.exe, &paths.new);
-                let _ = std::fs::rename(&paths.old, &paths.exe);
-                self.cfg.last_update_tag = previous_tag;
+                if let Err(r) = updater::rollback(&paths) {
+                    self.log(format!("update: {r}"));
+                }
+                (self.cfg.last_update_tag, self.cfg.last_update_exe) = previous;
                 self.save();
                 self.log(format!("update: could not start the new version ({e}); rolled back"));
                 if was_running {
@@ -688,7 +691,7 @@ impl Controller {
     /// but never installs (used to test the update path).
     pub fn check_update_blocking(&self) {
         let log = |s: String| self.log(s);
-        let last = self.cfg.last_update_tag.clone();
+        let last = last_tag(&self.cfg);
         match updater::Paths::current().and_then(|p| updater::prepare(&p, &last, &log).map(|v| (p, v))) {
             Ok((p, Some((v, _)))) => {
                 self.log(format!("update check: {v} downloaded and verified (not installed in check mode)"));
@@ -698,6 +701,11 @@ impl Controller {
             Err(e) => self.log(format!("update check: {e}")),
         }
     }
+}
+
+/// The update last installed into the running exe.
+fn last_tag(cfg: &Config) -> String {
+    updater::Paths::current().map(|p| cfg.last_update_for(&p.exe).to_string()).unwrap_or_default()
 }
 
 fn run_update_check(st: &UpdateState, log: &Sender<String>, install: bool) {
@@ -794,6 +802,17 @@ fn probe_now(resolvers: &[std::net::SocketAddr], stats: &Stats, ctx: ProbeCtx) -
     (p, worked)
 }
 
+/// One full test: the main probe plus every endpoint.
+fn run_trial(resolvers: &[std::net::SocketAddr], stats: &Stats, ctx: ProbeCtx) -> doctor::Trial {
+    let (probe, worked) = probe_now(resolvers, stats, ctx);
+    doctor::Trial {
+        verdict: selftest::verdict(&probe, worked),
+        poisoned: probe.system_dns_poisoned(),
+        fixed: is_fixed(&probe, worked, ctx.dns_fix),
+        hosts: selftest::probe_hosts(resolvers),
+    }
+}
+
 /// Overall success: the target's handshake works AND the system isn't still being sent to a
 /// poisoned DNS answer that the DNS fix would correct.
 fn is_fixed(p: &selftest::Probe, worked: bool, dns_fix_on: bool) -> bool {
@@ -831,46 +850,29 @@ fn doctor_worker(
     let ctx = |c: &Config| ProbeCtx { tracking, dns_fix: c.dns_fix };
 
     std::thread::sleep(Duration::from_millis(400)); // let the engine warm up
-    p("testing the target with the current settings");
-    let (probe, worked) = probe_now(&resolvers, &stats, ctx(&original));
-    p("checking each target endpoint");
-    let hosts = selftest::probe_hosts(&resolvers);
-    let block = selftest::dominant_block(&hosts);
-    send(DoctorMsg::Hosts(hosts));
-    let first = selftest::verdict(&probe, worked);
-    if is_fixed(&probe, worked, original.dns_fix) || !fix {
-        return finish(first, probe.system_dns_poisoned());
+    p("testing the target and each of its endpoints with the current settings");
+    let first = run_trial(&resolvers, &stats, ctx(&original));
+    send(DoctorMsg::Hosts(first.hosts.clone()));
+    if !fix {
+        return finish(first.verdict, first.poisoned);
     }
-    if first == Verdict::NoConnectivity {
-        p("no internet connection at all; nothing for easy-dpi to fix, settings unchanged");
-        return finish(first, false);
+    let out = doctor::auto_fix(
+        &original,
+        first,
+        |c| {
+            if !apply(c) {
+                return None; // main thread busy/gone
+            }
+            std::thread::sleep(Duration::from_millis(600)); // engine restart settle
+            Some(run_trial(&resolvers, &stats, ctx(c)))
+        },
+        p,
+    );
+    if out.reapply {
+        apply(&out.config);
     }
-    if let Some(b) = block {
-        p(&format!("endpoints are mostly: {}; trying the presets that suit that first", b.describe()));
-    }
-
-    let mut cfg = original.clone();
-    let mut last = (first, probe.system_dns_poisoned());
-    for remedy in doctor::remedy_plan_for(&cfg, block) {
-        if !remedy.apply(&mut cfg) {
-            continue; // already in that state
-        }
-        p(&format!("trying: {}", remedy.describe()));
-        if !apply(&cfg) {
-            return finish(last.0, last.1); // main thread busy/gone: report what we know
-        }
-        std::thread::sleep(Duration::from_millis(600)); // engine restart settle
-        let (probe, worked) = probe_now(&resolvers, &stats, ctx(&cfg));
-        last = (selftest::verdict(&probe, worked), probe.system_dns_poisoned());
-        if is_fixed(&probe, worked, cfg.dns_fix) {
-            p("The target is getting through now");
-            return finish(Verdict::Working, false);
-        }
-    }
-    // Nothing worked: put the user's own settings back instead of leaving the last preset.
-    p("no preset got the target through; your previous settings are restored; see the findings");
-    apply(&original);
-    finish(last.0, last.1);
+    send(DoctorMsg::Hosts(out.trial.hosts));
+    finish(out.trial.verdict, out.trial.poisoned);
 }
 
 /// Path of the log file (next to config.toml). Rewritten on every launch.

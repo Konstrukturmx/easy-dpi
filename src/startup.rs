@@ -1,7 +1,8 @@
 //! "Run at Windows startup" via a Task Scheduler task with highest privileges,
 //! so the admin-only app starts at logon without a UAC prompt.
 
-use std::path::Path;
+use crate::updater;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const TASK_NAME: &str = "easy-dpi";
@@ -84,7 +85,7 @@ pub fn utf16_with_bom(s: &str) -> Vec<u8> {
 }
 
 fn schtasks(args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("schtasks.exe");
+    let mut cmd = Command::new(crate::winpath::system_tool("schtasks.exe"));
     cmd.args(args);
     #[cfg(windows)]
     {
@@ -93,7 +94,9 @@ fn schtasks(args: &[&str]) -> Result<String, String> {
     }
     let out = cmd.output().map_err(|e| format!("cannot run schtasks: {e}"))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        // `/XML` output may be UTF-16 or the console code page; the parts compared are ASCII
+        let bytes: Vec<u8> = out.stdout.into_iter().filter(|b| *b != 0).collect();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
@@ -108,15 +111,102 @@ pub fn is_enabled() -> bool {
 /// registering its own command to run elevated at every logon. `%SystemRoot%\Temp` only lets
 /// users create files, not touch ours; the name is unpredictable and must not exist yet.
 fn staging_file() -> std::path::PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    std::path::PathBuf::from(root).join("Temp").join(format!("easy-dpi-task-{}-{nonce:x}.xml", std::process::id()))
+    crate::winpath::windows_dir().join("Temp").join(format!("easy-dpi-task-{}-{nonce:x}.xml", std::process::id()))
 }
 
-/// Creates (or replaces) the logon task for the running exe.
+/// `C:\Program Files\easy-dpi`, where the copy that runs elevated at logon lives.
+pub fn install_dir() -> Result<PathBuf, String> {
+    Ok(crate::winpath::program_files()?.join("easy-dpi"))
+}
+
+/// The exe the logon task runs.
+pub fn installed_exe() -> Result<PathBuf, String> {
+    Ok(install_dir()?.join(updater::ASSET_NAME))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Copies the running exe to Program Files and returns that path. A signed copy that is already
+/// there is kept: it updates itself, so it may be newer than the running exe.
+///
+/// The task starts its exe elevated with no prompt, so the exe must not sit where an ordinary
+/// program could replace it (Downloads, a second drive, ...). The signature of the copy is checked
+/// *after* it is inside the protected folder, so swapping the source during the copy gains nothing.
+fn install_copy() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dest = installed_exe()?;
+    if same_path(&exe, &dest) {
+        return Ok(dest);
+    }
+    place_copy(&exe, &dest, &|p| {
+        // unsigned developer builds can only be installed from a debug build
+        if cfg!(debug_assertions) { Ok(String::new()) } else { updater::verify_signer(p) }
+    })?;
+    Ok(dest)
+}
+
+/// Copies `src` to `dest` through a staged file that must pass `verify`, unless `dest` already
+/// passes it.
+fn place_copy(src: &Path, dest: &Path, verify: &dyn Fn(&Path) -> Result<String, String>) -> Result<(), String> {
+    if dest.is_file() && verify(dest).is_ok() {
+        return Ok(());
+    }
+    let dir = dest.parent().ok_or("no install folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let paths = updater::Paths::for_exe(dest);
+    let r = std::fs::copy(src, &paths.new)
+        .map_err(|e| format!("cannot copy to {}: {e}", dir.display()))
+        .and_then(|_| verify(&paths.new).map_err(|e| format!("only a signed easy-dpi.exe can be set to run at startup: {e}")))
+        .and_then(|_| {
+            if dest.exists() {
+                updater::swap(&paths)
+            } else {
+                std::fs::rename(&paths.new, dest).map_err(|e| format!("cannot place {}: {e}", dest.display()))
+            }
+        });
+    if r.is_err() {
+        let _ = std::fs::remove_file(&paths.new);
+        let _ = std::fs::remove_dir(dir); // only if empty
+    }
+    r
+}
+
+/// Removes the files easy-dpi put into `dir`, then the folder if nothing else is in it.
+fn remove_install(dir: &Path) {
+    for name in ["easy-dpi.exe", "easy-dpi.exe.old", "easy-dpi.exe.new", "WinDivert64.sys", "WinDivert64.sys.tmp"] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// `true` if the task definition `xml` runs `exe`.
+fn task_runs(xml: &str, exe: &Path) -> bool {
+    let want = format!("<command>\"{}\"</command>", xml_escape(&exe.display().to_string())).to_lowercase();
+    // Task Scheduler may hand quotes back as entities
+    xml.replace("&quot;", "\"").to_lowercase().contains(&want)
+}
+
+/// Re-points a task made by an older version (which ran the exe from wherever it was) at the
+/// Program Files copy. `Ok(true)` = changed.
+pub fn migrate() -> Result<bool, String> {
+    let Ok(xml) = schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]) else { return Ok(false) };
+    let exe = installed_exe()?;
+    if task_runs(&xml, &exe) && exe.is_file() {
+        return Ok(false);
+    }
+    enable().map(|()| true)
+}
+
+/// Copies easy-dpi to Program Files and creates (or replaces) the logon task that runs it.
 pub fn enable() -> Result<(), String> {
     use std::io::Write;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = install_copy()?;
     let user = current_user().ok_or("cannot determine the current user")?;
     let file = staging_file();
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| e.to_string())?;
@@ -130,10 +220,16 @@ pub fn enable() -> Result<(), String> {
 }
 
 pub fn disable() -> Result<(), String> {
-    if !is_enabled() {
-        return Ok(());
+    if is_enabled() {
+        schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]).map_err(|e| format!("could not remove the startup task: {e}"))?;
     }
-    schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]).map(|_| ()).map_err(|e| format!("could not remove the startup task: {e}"))
+    // The running exe can't delete itself; then the (now unused) copy stays where it is.
+    if let (Ok(dir), Ok(exe)) = (install_dir(), std::env::current_exe())
+        && !same_path(&exe, &dir.join(updater::ASSET_NAME))
+    {
+        remove_install(&dir);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -149,6 +245,45 @@ mod tests {
         assert!(x.contains(r#"<Command>"C:\Apps\A&amp;B\easy-dpi.exe"</Command>"#));
         assert!(x.contains("<Arguments>--minimized</Arguments>"));
         assert_eq!(x.matches(r"<UserId>PC\Kemal</UserId>").count(), 2);
+    }
+
+    #[test]
+    fn old_tasks_are_recognised() {
+        let exe = Path::new(r"C:\Program Files\easy-dpi\easy-dpi.exe");
+        assert!(task_runs(&task_xml(exe, "u"), exe));
+        assert!(task_runs(&task_xml(exe, "u").replace('"', "&quot;"), exe));
+        assert!(!task_runs(&task_xml(Path::new(r"D:\dl\easy-dpi.exe"), "u"), exe));
+        assert!(installed_exe().unwrap().starts_with(crate::winpath::program_files().unwrap()));
+    }
+
+    #[test]
+    fn install_copy_is_verified_replaces_and_is_removed_cleanly() {
+        let root = std::env::temp_dir().join(format!("easy-dpi-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (src, dir) = (root.join("src.exe"), root.join("pf"));
+        let dest = dir.join("easy-dpi.exe");
+        std::fs::write(&src, b"one").unwrap();
+        // rejected by the signature check: nothing is left behind
+        assert!(place_copy(&src, &dest, &|_| Err("unsigned".into())).is_err());
+        assert!(!dir.exists());
+        let ok = |_: &Path| Ok(String::new());
+        place_copy(&src, &dest, &ok).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"one");
+        // a valid copy is kept (it may have updated itself), an invalid one is replaced
+        std::fs::write(&src, b"two").unwrap();
+        place_copy(&src, &dest, &ok).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"one");
+        let two_only = |f: &Path| if std::fs::read(f).unwrap() == b"two" { Ok(String::new()) } else { Err("bad".to_string()) };
+        place_copy(&src, &dest, &two_only).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"two");
+        // a rejected replacement leaves what was there
+        assert!(place_copy(&src, &dest, &|_| Err("unsigned".into())).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"two");
+        std::fs::write(dir.join("users.txt"), b"x").unwrap();
+        remove_install(&dir);
+        assert!(!dest.exists() && dir.join("users.txt").exists(), "only our own files are removed");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

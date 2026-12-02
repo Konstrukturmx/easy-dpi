@@ -265,8 +265,7 @@ fn base64(data: &[u8]) -> String {
 #[cfg(windows)]
 pub fn run_powershell(script: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let exe = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let exe = crate::winpath::system32().join(r"WindowsPowerShell\v1.0\powershell.exe");
     let out = std::process::Command::new(exe)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encode_command(script)])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW

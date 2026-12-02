@@ -205,6 +205,54 @@ pub fn swap(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
+/// Undoes [`swap`]: the old exe goes back, the rejected one is deleted.
+pub fn rollback(paths: &Paths) -> Result<(), String> {
+    let _ = std::fs::remove_file(&paths.new);
+    std::fs::rename(&paths.exe, &paths.new).map_err(|e| format!("cannot move the rejected update aside: {e}"))?;
+    let r = std::fs::rename(&paths.old, &paths.exe).map_err(|e| format!("cannot restore the previous exe: {e}"));
+    let _ = std::fs::remove_file(&paths.new);
+    r
+}
+
+/// Keeps `path` open so nobody can change, rename or replace it. An antivirus may be scanning the
+/// new file for a moment, so opening is retried for ~2 s.
+#[cfg(windows)]
+fn lock_unchanged(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let mut last = String::new();
+    for _ in 0..10 {
+        match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path) {
+            Ok(f) => return Ok(f),
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(format!("cannot lock {}: {last}", path.display()))
+}
+
+#[cfg(not(windows))]
+fn lock_unchanged(path: &Path) -> Result<std::fs::File, String> {
+    std::fs::File::open(path).map_err(|e| e.to_string())
+}
+
+/// Swaps the update in and checks its signature again in its final place. The download may have
+/// waited a long time in a folder other programs can write to, so the earlier check isn't enough.
+/// Keep the returned handle until the new exe has been started: while it is open the verified
+/// file can't be replaced. If the check fails, the previous exe is put back.
+pub fn swap_verified(paths: &Paths, verify: &dyn Fn(&Path) -> Result<String, String>) -> Result<std::fs::File, String> {
+    if let Err(e) = verify(&paths.new) {
+        let _ = std::fs::remove_file(&paths.new);
+        return Err(format!("the downloaded update was changed: {e}"));
+    }
+    swap(paths)?;
+    let checked = lock_unchanged(&paths.exe).and_then(|lock| verify(&paths.exe).map(|_| lock));
+    checked.map_err(|e| match rollback(paths) {
+        Ok(()) => format!("the update was rejected: {e}"),
+        Err(r) => format!("the update was rejected: {e}; {r}"),
+    })
+}
+
 /// `true` when `tag` was already installed and yet is still offered as newer: the release's exe
 /// is older than its tag (a stale asset or a forgotten version bump). Installing it again would
 /// restart the app into the same old version over and over, so it's skipped.
@@ -462,6 +510,61 @@ mod tests {
         assert!(swap(&p).is_err());
         assert_eq!(std::fs::read(&p.exe).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_update_changed_after_download_is_not_installed() {
+        let dir = std::env::temp_dir().join(format!("easy-dpi-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Paths::for_exe(&dir.join("easy-dpi.exe"));
+        let fresh = || {
+            std::fs::write(&p.exe, b"old").unwrap();
+            std::fs::write(&p.new, b"good").unwrap();
+        };
+        let good = |f: &Path| if std::fs::read(f).unwrap() == b"good" { Ok("T".to_string()) } else { Err("bad signature".to_string()) };
+
+        // changed before the install
+        fresh();
+        std::fs::write(&p.new, b"evil").unwrap();
+        assert!(swap_verified(&p, &good).is_err());
+        assert_eq!(std::fs::read(&p.exe).unwrap(), b"old");
+        assert!(!p.new.exists());
+
+        // changed between the first check and the swap: rolled back
+        fresh();
+        let first = std::cell::Cell::new(true);
+        let racing = |f: &Path| {
+            if first.replace(false) {
+                std::fs::write(f, b"evil").unwrap();
+                return Ok("T".to_string());
+            }
+            good(f)
+        };
+        assert!(swap_verified(&p, &racing).is_err());
+        assert_eq!(std::fs::read(&p.exe).unwrap(), b"old");
+
+        // intact: installed, and nobody can touch it while the handle is held
+        fresh();
+        let lock = swap_verified(&p, &good).unwrap();
+        assert_eq!(std::fs::read(&p.exe).unwrap(), b"good");
+        assert!(std::fs::write(&p.exe, b"evil").is_err());
+        assert!(std::fs::rename(&p.exe, dir.join("x")).is_err());
+        drop(lock);
+        rollback(&p).unwrap();
+        assert_eq!(std::fs::read(&p.exe).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_locked_exe_can_still_be_started() {
+        let exe = std::env::temp_dir().join(format!("easy-dpi-lock-{}.exe", std::process::id()));
+        std::fs::copy(crate::winpath::system_tool("hostname.exe"), &exe).unwrap();
+        let lock = lock_unchanged(&exe).unwrap();
+        let out = std::process::Command::new(&exe).output();
+        drop(lock);
+        assert!(out.is_ok_and(|o| o.status.success()), "the updater starts the new exe while holding it");
+        let _ = std::fs::remove_file(&exe);
     }
 
     #[test]

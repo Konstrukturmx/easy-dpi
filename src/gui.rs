@@ -44,8 +44,7 @@ pub fn run(ctl: &mut Controller, tray: &Tray) {
 /// from disk only while the window is open, so nothing extra is embedded in the exe. If the font
 /// is missing, the built-in fonts are kept as they are.
 fn add_symbol_font(ctx: &egui::Context) {
-    let windir = std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from);
-    let Ok(bytes) = std::fs::read(windir.join("Fonts").join("seguisym.ttf")) else { return };
+    let Ok(bytes) = std::fs::read(easy_dpi::winpath::windows_dir().join("Fonts").join("seguisym.ttf")) else { return };
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("segoe-ui-symbol".into(), Arc::new(egui::FontData::from_owned(bytes)));
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
@@ -190,9 +189,9 @@ impl<'a> Gui<'a> {
         });
         ui.checkbox(&mut c.verbose_log, "Verbose log (one line per target connection)");
         if ui.button("Reset engine settings to defaults").clicked() {
-            let keep = (c.was_running, c.start_on_launch, c.launch_target, c.target_path.clone(), c.auto_update, std::mem::take(&mut c.learned_hosts));
+            let keep = (c.was_running, c.start_on_launch, c.launch_target, c.target_path.clone(), c.auto_update, std::mem::take(&mut c.learned_hosts), std::mem::take(&mut c.last_update_tag), std::mem::take(&mut c.last_update_exe));
             *c = Config::default();
-            (c.was_running, c.start_on_launch, c.launch_target, c.target_path, c.auto_update, c.learned_hosts) = keep;
+            (c.was_running, c.start_on_launch, c.launch_target, c.target_path, c.auto_update, c.learned_hosts, c.last_update_tag, c.last_update_exe) = keep;
             self.dns_servers = c.dns_servers.join("\n");
             self.extra.clear();
         }
@@ -287,7 +286,7 @@ impl<'a> Gui<'a> {
             let mut auto = self.ctl.autostart;
             if ui
                 .checkbox(&mut auto, "Run at Windows startup (in the tray, no UAC prompt)")
-                .on_hover_text("Creates/removes the Task Scheduler task \"easy-dpi\" (run with highest privileges at logon).")
+                .on_hover_text("Copies easy-dpi to Program Files (so other programs can't replace it) and creates the Task Scheduler task \"easy-dpi\" (run with highest privileges at logon). Off: removes both.")
                 .changed()
             {
                 self.ctl.set_autostart(auto);

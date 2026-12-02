@@ -1,12 +1,14 @@
 //! DNS message parsing (question name + A/AAAA answers) and the target IP book.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 pub struct Message {
     pub id: u16,
     pub is_response: bool,
+    /// 0 = no error, 3 = the name doesn't exist
+    pub rcode: u8,
     pub qname: String,
     pub answers: Vec<IpAddr>,
 }
@@ -75,7 +77,56 @@ pub fn parse(b: &[u8]) -> Option<Message> {
         }
         pos = rd + rdlen as usize;
     }
-    Some(Message { id, is_response: flags & 0x8000 != 0, qname, answers })
+    Some(Message { id, is_response: flags & 0x8000 != 0, rcode: (flags & 0x0f) as u8, qname, answers })
+}
+
+/// A standard recursive A question.
+pub fn build_query(id: u16, name: &str) -> Vec<u8> {
+    let mut b = Vec::with_capacity(18 + name.len());
+    b.extend_from_slice(&id.to_be_bytes());
+    b.extend_from_slice(&0x0100u16.to_be_bytes()); // recursion desired
+    b.extend_from_slice(&1u16.to_be_bytes()); // one question
+    b.extend_from_slice(&[0; 6]);
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        b.push(label.len() as u8);
+        b.extend_from_slice(label.as_bytes());
+    }
+    b.push(0);
+    b.extend_from_slice(&[0, 1, 0, 1]); // A, IN
+    b
+}
+
+/// An id that can't be guessed from earlier ones (std's hasher keys come from the OS RNG).
+pub fn random_id() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish() as u16
+}
+
+/// `true` if `m` is a reply to the question `id`/`name`.
+pub fn answers_question(m: &Message, id: u16, name: &str) -> bool {
+    m.is_response && m.id == id && m.qname.eq_ignore_ascii_case(name.trim_end_matches('.'))
+}
+
+/// Asks `server` for the IPv4 addresses of `name`. `None` = no usable answer (timeout, server
+/// error); an empty list = the name has none. Replies from another address, or that don't match
+/// the question, are ignored, so a forged packet neither counts nor ends the wait.
+pub fn query_a(name: &str, server: SocketAddr, timeout: Duration) -> Option<Vec<Ipv4Addr>> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect(server).ok()?; // the OS then drops packets from anyone else
+    let id = random_id();
+    sock.send(&build_query(id, name)).ok()?;
+    let until = Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+    loop {
+        let left = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        sock.set_read_timeout(Some(left.max(Duration::from_millis(1)))).ok()?;
+        let n = sock.recv(&mut buf).ok()?;
+        let Some(m) = parse(&buf[..n]).filter(|m| answers_question(m, id, name)) else { continue };
+        if m.rcode != 0 && m.rcode != 3 {
+            return None;
+        }
+        return Some(m.answers.into_iter().filter_map(|ip| if let IpAddr::V4(v4) = ip { Some(v4) } else { None }).collect());
+    }
 }
 
 /// IPs learned from DNS answers. Used only when a ClientHello is too large for the SNI
@@ -121,6 +172,58 @@ impl IpBook {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn query_is_a_well_formed_a_question() {
+        let q = build_query(0x2222, "discord.com");
+        assert_eq!(&q[..6], &[0x22, 0x22, 0x01, 0x00, 0x00, 0x01]);
+        assert_eq!(&q[12..], b"\x07discord\x03com\x00\x00\x01\x00\x01");
+    }
+
+    #[test]
+    fn ids_vary() {
+        let ids: HashSet<u16> = (0..64).map(|_| random_id()).collect();
+        assert!(ids.len() > 32);
+    }
+
+    #[test]
+    fn forged_and_mismatched_replies_are_ignored() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let forger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 512];
+            let (_, from) = server.recv_from(&mut b).unwrap();
+            let id = u16::from_be_bytes([b[0], b[1]]);
+            forger.send_to(&response(id, "discord.com", &[[6, 6, 6, 1]]), from).unwrap(); // wrong sender
+            server.send_to(&response(id ^ 1, "discord.com", &[[6, 6, 6, 2]]), from).unwrap(); // wrong id
+            server.send_to(&response(id, "evil.com", &[[6, 6, 6, 3]]), from).unwrap(); // wrong name
+            server.send_to(b"junk", from).unwrap();
+            server.send_to(&response(id, "discord.com", &[[1, 2, 3, 4]]), from).unwrap();
+        });
+        assert_eq!(query_a("discord.com", addr, Duration::from_secs(5)), Some(vec![Ipv4Addr::new(1, 2, 3, 4)]));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn no_answer_is_not_the_same_as_no_address() {
+        let reply = |rcode: u8| {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap();
+            let t = std::thread::spawn(move || {
+                let mut b = [0u8; 512];
+                let (_, from) = server.recv_from(&mut b).unwrap();
+                let mut r = response(u16::from_be_bytes([b[0], b[1]]), "a.discord.media", &[]);
+                r[3] = r[3] & 0xf0 | rcode;
+                server.send_to(&r, from).unwrap();
+            });
+            let got = query_a("a.discord.media", addr, Duration::from_secs(5));
+            t.join().unwrap();
+            got
+        };
+        assert_eq!(reply(3), Some(vec![]), "NXDOMAIN");
+        assert_eq!(reply(2), None, "SERVFAIL");
+    }
 
     /// Builds a DNS response for `name` with the given A records (answers use a name pointer).
     pub fn response(id: u16, name: &str, ips: &[[u8; 4]]) -> Vec<u8> {
