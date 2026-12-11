@@ -1,6 +1,6 @@
 [package]
 name = "easy-dpi"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
 description = "Targeted DPI desync that only touches selected sites and apps (WinDivert + egui)"
 license = "MIT"
@@ -30,7 +30,7 @@ ureq = { version = "3.5.2", default-features = false, features = ["native-tls", 
 windivert = { version = "0.7.0-beta.4", features = ["static"] }
 # for ChecksumFlags (not re-exported by windivert's prelude); same version windivert uses
 windivert-sys = "0.11.0-beta.2"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Registry", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [profile.release]
 # Slower to build (~2 min), ~1.2 MB smaller exe. panic stays "unwind": cleanup of the hosts file and

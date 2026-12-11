@@ -2,6 +2,12 @@
 
 All notable changes to easy-dpi. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-11
+
+### Fixed
+
+- **"The system cannot find the file specified" on Start.** WinDivert registers its driver once, as the Windows service `WinDivert`, pointing at the `WinDivert64.sys` of the first copy that loaded it, and cleans that service up only after a successful start. If that first start failed (for example blocked by an antivirus) and the folder was later removed, for instance by turning **Run at Windows startup** off, every copy of easy-dpi, from any folder, failed to start the driver. easy-dpi now re-points such a stopped service at its own `WinDivert64.sys` before Start and says so in the log. A running service, or one whose file still exists, is left alone.
+
 ## [1.1.1] - 2026-12-02
 
 ### Security
@@ -75,5 +81,7 @@ First public release.
 - Diagnostics with an automatic problem-fixer that changes only easy-dpi's own settings.
 - Tray icon, run at Windows startup without a UAC prompt, single instance.
 
+[1.1.2]: https://github.com/Konstrukturmx/easy-dpi/compare/v1.1.1...v1.1.2
+[1.1.1]: https://github.com/Konstrukturmx/easy-dpi/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Konstrukturmx/easy-dpi/compare/v1.0...v1.1.0
 [1.0.0]: https://github.com/Konstrukturmx/easy-dpi/releases/tag/v1.0

@@ -147,10 +147,18 @@ impl Controller {
             return;
         }
         self.error = None;
-        if let Err(e) = driver_file::ensure_next_to_exe() {
-            self.log(format!("driver file: {e}"));
-            self.error = Some(format!("Driver file: {e}"));
-            return;
+        let sys = match driver_file::ensure_next_to_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.log(format!("driver file: {e}"));
+                self.error = Some(format!("Driver file: {e}"));
+                return;
+            }
+        };
+        match driver_file::repair_stale_service(&sys) {
+            Ok(Some(old)) => self.log(format!("repaired the WinDivert driver service, which pointed at the missing {old}")),
+            Ok(None) => {}
+            Err(e) => self.log(e),
         }
         match Engine::start(self.cfg.clone(), self.stats.clone(), self.log_tx.clone()) {
             Ok(e) => {

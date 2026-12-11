@@ -69,7 +69,7 @@ Get-FileHash .\easy-dpi.exe -Algorithm SHA256
 (Get-AuthenticodeSignature .\easy-dpi.exe).SignerCertificate.Thumbprint   # 0ED8071EB74B16FA6EEC1EE58917F043219DF7EB
 ```
 
-The certificate (`CN=discord-dpi test signing`) is the project's own self-signed one. It proves the file is unmodified and is what the updater checks, but it is not a trusted CA certificate, so SmartScreen may still warn on first run. Some antivirus products flag any WinDivert-based tool by heuristics. VirusTotal report for v1.1.1 (`easy-dpi.exe`, scanned 2 Dec 2026): [0 / 69 detections](https://www.virustotal.com/gui/file/062c8faf5fb09d1845b87a796c67eb498ba8fa461557111a1e4070dd9a4f0da6).
+The certificate (`CN=discord-dpi test signing`) is the project's own self-signed one. It proves the file is unmodified and is what the updater checks, but it is not a trusted CA certificate, so SmartScreen may still warn on first run. Some antivirus products flag any WinDivert-based tool by heuristics. VirusTotal report for v1.1.2 (`easy-dpi.exe`, scanned 11 Dec 2026): [0 / 68 detections](https://www.virustotal.com/gui/file/0142221bb1eab9c9b1fa1cb9206e98e3ce4442c64953aa0f96929e1970b555bc).
 
 ## Presets
 
@@ -272,7 +272,7 @@ cargo test --lib
 - **Publishing a release:**
   1. Bump `version` in `Cargo.toml`, add a section to `CHANGELOG.md`, and commit.
   2. Run `release.ps1`.
-  3. Create a GitHub release whose tag is that version (`v1.1.1`), with the notes from `docs/release-notes/`.
+  3. Create a GitHub release whose tag is that version (`v1.1.2`), with the notes from `docs/release-notes/`.
   4. Upload the four files from `dist\`. The exe asset must be named `easy-dpi.exe`.
 - **Signing:** the script signs with `CN=discord-dpi test signing` from `Cert:\CurrentUser\My` and timestamps via DigiCert. It refuses to finish unless the signer's thumbprint is in `PINNED_SIGNERS` in `src\updater.rs`, because installed copies would reject the update otherwise. To switch certificates, ship one release that pins both the old and the new thumbprint, signed with the old one.
 - A self-signed certificate does **not** remove SmartScreen or antivirus warnings; only a trusted CA certificate does, ideally EV.
