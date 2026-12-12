@@ -81,7 +81,12 @@ enum DnsJob {
 impl Controller {
     pub fn new() -> Self {
         let (log_tx, log_rx) = start_logger();
-        let (cfg, cfg_warning) = Config::load_checked();
+        let (mut cfg, cfg_warning) = Config::load_checked();
+        if let Ok(p) = updater::Paths::current()
+            && cfg.claim_legacy_update(&p.exe, updater::Version::current())
+        {
+            let _ = cfg.save();
+        }
         if let Some(w) = cfg_warning {
             let _ = log_tx.try_send(w);
         }

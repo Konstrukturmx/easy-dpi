@@ -1,6 +1,6 @@
 [package]
 name = "easy-dpi"
-version = "1.1.2"
+version = "1.1.3"
 edition = "2024"
 description = "Targeted DPI desync that only touches selected sites and apps (WinDivert + egui)"
 license = "MIT"

@@ -118,6 +118,22 @@ impl Config {
         if same { &self.last_update_tag } else { "" }
     }
 
+    /// 1.1.0 recorded the installed tag without the exe, so that tag held back every copy, and
+    /// an older copy elsewhere (e.g. the startup copy) refused that update as "already tried".
+    /// A copy that already runs that version or a newer one is the copy that got it, so it
+    /// claims the tag. If none does (the release's exe really was older than its tag), the tag
+    /// keeps holding every copy back, as before. `true` = changed.
+    pub fn claim_legacy_update(&mut self, exe: &std::path::Path, running: crate::updater::Version) -> bool {
+        if !self.last_update_exe.is_empty() || self.last_update_tag.is_empty() {
+            return false;
+        }
+        if crate::updater::Version::parse(&self.last_update_tag).is_none_or(|tag| running < tag) {
+            return false;
+        }
+        self.last_update_exe = exe.display().to_string();
+        true
+    }
+
     /// Copies from `from` only what the automatic fixer may change (the preset's desync settings
     /// and the DNS-fix switch), leaving every other setting alone.
     pub fn take_fixable_settings(&mut self, from: &Config) {
@@ -253,6 +269,27 @@ mod tests {
         assert_eq!(c.last_update_for(startup), "", "installed only into the other copy");
         c.last_update_exe.clear(); // written by 1.1.0
         assert_eq!(c.last_update_for(startup), "v1.2.0");
+    }
+
+    #[test]
+    fn a_tag_without_exe_is_claimed_by_the_copy_that_got_it() {
+        use crate::updater::Version;
+        let (here, startup) = (std::path::Path::new(r"D:\dl\easy-dpi.exe"), std::path::Path::new(r"C:\Program Files\easy-dpi\easy-dpi.exe"));
+        let legacy = || Config { last_update_tag: "v1.2.0".into(), ..Config::default() };
+        // an older copy can't be the one that got v1.2.0: nothing changes
+        let mut c = legacy();
+        assert!(!c.claim_legacy_update(startup, Version(1, 1, 1)));
+        assert_eq!(c.last_update_for(startup), "v1.2.0");
+        // the updated copy claims it; then the older copy is free to update
+        assert!(c.claim_legacy_update(here, Version(1, 2, 0)));
+        assert_eq!(c.last_update_for(here), "v1.2.0");
+        assert_eq!(c.last_update_for(startup), "");
+        assert!(!c.claim_legacy_update(startup, Version(1, 3, 0)), "already claimed");
+        // newer than the tag also claims it; no tag or a bad tag claims nothing
+        assert!(legacy().claim_legacy_update(here, Version(1, 3, 0)));
+        assert!(!Config::default().claim_legacy_update(here, Version(9, 0, 0)));
+        let mut bad = Config { last_update_tag: "v1.2.0-beta".into(), ..Config::default() };
+        assert!(!bad.claim_legacy_update(here, Version(9, 0, 0)));
     }
 
     #[test]

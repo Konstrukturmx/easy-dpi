@@ -2,6 +2,12 @@
 
 All notable changes to easy-dpi. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.3] - 2026-12-12
+
+### Fixed
+
+- **A copy that never got an update could stay on its old version.** When 1.1.0 installed an update, it recorded the new version's tag but not which exe it updated. Every other copy on the same PC, for example the startup copy in Program Files, then took that tag as its own and refused the update as "already tried", until the next release. Now the copy that already runs that version claims the tag, so the other copies update normally.
+
 ## [1.1.2] - 2026-12-11
 
 ### Fixed
@@ -81,6 +87,7 @@ First public release.
 - Diagnostics with an automatic problem-fixer that changes only easy-dpi's own settings.
 - Tray icon, run at Windows startup without a UAC prompt, single instance.
 
+[1.1.3]: https://github.com/Konstrukturmx/easy-dpi/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/Konstrukturmx/easy-dpi/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/Konstrukturmx/easy-dpi/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Konstrukturmx/easy-dpi/compare/v1.0...v1.1.0
